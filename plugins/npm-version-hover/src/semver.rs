@@ -1,5 +1,6 @@
 //! Just enough of npm's semver for one version per dependency: an optional
-//! `^`, `~`, `>=` or `=` and a version. Anything fancier is left alone.
+//! `^`, `~`, `>=` or `=` and a version, which may be partial (`1`, `1.2`,
+//! `1.x`). Anything fancier is left alone.
 //!
 //! From openidea-npm-versions (MIT, Francois Bothma), plus `Version::bump`.
 
@@ -14,32 +15,54 @@ pub struct Version {
     pub pre: Option<String>,
 }
 
-impl Version {
-    pub fn parse(text: &str) -> Option<Version> {
-        let text = text.split('+').next()?;
-        let (core, pre) = match text.split_once('-') {
-            Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
-            Some(_) => return None,
-            None => (text, None),
-        };
-        let mut parts = core.split('.');
-        let mut number = |required: bool| -> Option<u64> {
-            match parts.next() {
-                Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p.parse().ok(),
-                None if !required => Some(0),
-                _ => None,
-            }
-        };
-        let version = Version {
-            major: number(true)?,
-            minor: number(false)?,
-            patch: number(false)?,
-            pre,
-        };
-        if parts.next().is_some() {
+/// A version whose trailing parts may be missing or wildcards (`1`, `1.2`,
+/// `1.x`, `1.2.*`): zeros stand in for them, and the count says how many
+/// were given. A prerelease needs all three.
+fn parse_partial(text: &str) -> Option<(Version, u8)> {
+    let text = text.split('+').next()?;
+    let (core, pre) = match text.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
+        Some(_) => return None,
+        None => (text, None),
+    };
+    let mut numbers: Vec<u64> = Vec::new();
+    let mut wildcard = false;
+    for (i, part) in core.split('.').enumerate() {
+        if i == 3 {
             return None;
         }
-        Some(version)
+        if matches!(part, "x" | "X" | "*") {
+            wildcard = true;
+        } else if !wildcard && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+            numbers.push(part.parse().ok()?);
+        } else {
+            return None;
+        }
+    }
+    if numbers.is_empty() || (pre.is_some() && numbers.len() < 3) {
+        return None;
+    }
+    let given = numbers.len() as u8;
+    numbers.resize(3, 0);
+    let version = Version {
+        major: numbers[0],
+        minor: numbers[1],
+        patch: numbers[2],
+        pre,
+    };
+    Some((version, given))
+}
+
+impl Version {
+    /// A complete version, as registries publish them.
+    pub fn parse(text: &str) -> Option<Version> {
+        parse_partial(text)
+            .filter(|(_, given)| *given == 3)
+            .map(|(v, _)| v)
+    }
+
+    fn triple(&self) -> (u64, u64, u64) {
+        (self.major, self.minor, self.patch)
     }
 
     /// How big the step from `self` up to `newer` is.
@@ -89,7 +112,10 @@ impl fmt::Display for Version {
 pub struct Spec {
     /// `^`, `~`, `>=`, `=` or empty.
     pub prefix: &'static str,
+    /// The lowest version allowed: the declared one, zeros for missing parts.
     pub base: Version,
+    /// How many of major, minor and patch were declared (1–3): `1.x` has 1.
+    pub given: u8,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -113,29 +139,47 @@ impl Spec {
         if !rest.starts_with(|c: char| c.is_ascii_digit()) {
             return None;
         }
+        let (base, given) = parse_partial(rest)?;
         Some(Spec {
             prefix,
-            base: Version::parse(rest)?,
+            base,
+            given,
+        })
+    }
+
+    /// The first major.minor.patch past the range, as npm desugars it
+    /// (`^0.2` is `<0.3.0-0`, `~1` is `<2.0.0-0`); `None` when unbounded.
+    fn upper(&self) -> Option<(u64, u64, u64)> {
+        let b = &self.base;
+        let next_major = (b.major + 1, 0, 0);
+        let next_minor = (b.major, b.minor + 1, 0);
+        let next_patch = (b.major, b.minor, b.patch + 1);
+        Some(match (self.prefix, self.given) {
+            (">=", _) => return None,
+            ("^", 1) => next_major,
+            ("^", _) if b.major > 0 => next_major,
+            ("^", 2) => next_minor,
+            ("^", _) if b.minor > 0 => next_minor,
+            ("^", _) => next_patch,
+            ("~", 1) => next_major,
+            ("~", _) => next_minor,
+            (_, 1) => next_major,
+            (_, 2) => next_minor,
+            _ => next_patch,
         })
     }
 
     pub fn allows(&self, v: &Version) -> bool {
         let b = &self.base;
-        match self.prefix {
-            ">=" => v >= b,
-            "^" => {
-                v >= b
-                    && if b.major > 0 {
-                        v.major == b.major
-                    } else if b.minor > 0 {
-                        v.major == 0 && v.minor == b.minor
-                    } else {
-                        v.major == 0 && v.minor == 0 && v.patch == b.patch
-                    }
-            }
-            "~" => v >= b && v.major == b.major && v.minor == b.minor,
-            _ => v == b,
+        // Like npm, a prerelease only matches a range naming a prerelease of
+        // the same major.minor.patch.
+        if v.pre.is_some() && !(b.pre.is_some() && v.triple() == b.triple()) {
+            return false;
         }
+        if matches!(self.prefix, "" | "=") && self.given == 3 {
+            return v == b;
+        }
+        v >= b && self.upper().is_none_or(|upper| v.triple() < upper)
     }
 
     pub fn status(&self, latest: &Version) -> Status {
@@ -160,7 +204,7 @@ mod tests {
     #[test]
     fn parses_and_orders_versions() {
         assert_eq!(v("1.2.3").to_string(), "1.2.3");
-        assert_eq!(v("1").to_string(), "1.0.0");
+        assert!(Version::parse("1").is_none() && Version::parse("1.2").is_none());
         assert_eq!(v("2.0.0-beta.1+sha").to_string(), "2.0.0-beta.1");
         assert!(v("2.0.0-beta.1") < v("2.0.0"));
         assert!(v("1.10.0") > v("1.9.9"));
@@ -176,7 +220,9 @@ mod tests {
             "workspace:^1.0.0",
             "npm:react@18",
             "github:a/b",
-            "1.x",
+            "x",
+            "1.x.3",
+            "1.2-beta",
             "^1 || ^2",
             ">=1 <2",
             "1.0.0 - 2.0.0",
@@ -203,6 +249,44 @@ mod tests {
         assert_eq!(s(">=1.2.0").status(&v("9.0.0")), Status::InRange);
         assert_eq!(s("^2.0.0").status(&v("2.0.0")), Status::UpToDate);
         assert_eq!(s("^3.0.0-rc.1").status(&v("2.9.0")), Status::UpToDate);
+        assert_eq!(
+            s("^1.2.0-beta.1").status(&v("1.2.0-beta.2")),
+            Status::InRange
+        );
+        assert_eq!(s("^1.2.0").status(&v("1.3.0-beta.1")), Status::Outdated);
+    }
+
+    #[test]
+    fn partial_versions_cover_what_npm_lets_them_cover() {
+        let s = |t: &str| Spec::parse(t).unwrap();
+        for (spec, inside, outside) in [
+            ("1", "1.9.0", "2.0.0"),
+            ("1.2", "1.2.9", "1.3.0"),
+            ("1.x", "1.9.0", "2.0.0"),
+            ("1.2.*", "1.2.9", "1.3.0"),
+            ("=1", "1.9.0", "2.0.0"),
+            ("~1", "1.9.0", "2.0.0"),
+            ("~1.2", "1.2.9", "1.3.0"),
+            ("^1", "1.9.0", "2.0.0"),
+            ("^1.2", "1.9.0", "2.0.0"),
+            ("^1.x", "1.9.0", "2.0.0"),
+            ("^0", "0.3.0", "1.0.0"),
+            ("^0.0", "0.0.9", "0.1.0"),
+            ("^0.2", "0.2.9", "0.3.0"),
+        ] {
+            assert_eq!(
+                s(spec).status(&v(inside)),
+                Status::InRange,
+                "{spec} {inside}"
+            );
+            assert_eq!(
+                s(spec).status(&v(outside)),
+                Status::Outdated,
+                "{spec} {outside}"
+            );
+        }
+        assert_eq!(s("1").status(&v("1.0.0")), Status::UpToDate);
+        assert_eq!(s(">=1").status(&v("5.0.0")), Status::InRange);
     }
 
     #[test]

@@ -10,6 +10,12 @@ Hover a dependency's name or version in `package.json` to see, like VS Code:
 Nothing else is drawn in the editor: no end-of-line labels, no warnings. Updating
 stays your call.
 
+Compared with [npm Package Versions](https://github.com/FJB-ZA/openidea-npm-versions)
+(`fjb-za.npm-versions`), which labels every dependency line with its latest version and
+underlines the outdated ones, this plugin stays out of the way until you hover, as VS
+Code does. It also asks the private registries your `.npmrc` names, where that plugin
+asks the public npm registry. Pick whichever suits you.
+
 ```
 vue · latest 3.5.47
 The progressive JavaScript framework for building modern web UI.

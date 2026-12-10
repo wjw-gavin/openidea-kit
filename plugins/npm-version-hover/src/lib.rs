@@ -708,6 +708,40 @@ mod tests {
     }
 
     #[test]
+    fn partial_ranges_are_classified_like_npm_in_the_hover() {
+        let dep = |spec: &str| Dependency {
+            name: "pkg".into(),
+            spec: spec.into(),
+            name_range: Range::default(),
+            spec_range: Range::default(),
+        };
+        for (spec, latest, expected) in [
+            ("1", "1.9.0", "`1` already allows `1.9.0` (minor update)"),
+            (
+                "1.2",
+                "1.2.9",
+                "`1.2` already allows `1.2.9` (patch update)",
+            ),
+            ("~1", "1.9.0", "`~1` already allows `1.9.0` (minor update)"),
+            ("^0", "0.3.0", "`^0` already allows `0.3.0` (minor update)"),
+            ("1", "2.0.0", "`2.0.0` is a **major** update, outside `1`"),
+            (
+                "^0.2",
+                "0.3.0",
+                "`0.3.0` is a **minor** update, outside `^0.2`",
+            ),
+        ] {
+            let info = Info {
+                latest: Some(latest.into()),
+                at: now(),
+                ..Info::default()
+            };
+            let text = render(&dep(spec), DEFAULT_REGISTRY, Some(&info), None, None);
+            assert!(text.contains(expected), "{spec} with {latest}: {text}");
+        }
+    }
+
+    #[test]
     fn registry_text_cannot_break_out_of_the_hover_markdown() {
         let (mock, _) = host();
         mock.on_fetch(|_| {
