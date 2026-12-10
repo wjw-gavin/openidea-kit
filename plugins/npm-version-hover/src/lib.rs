@@ -247,9 +247,9 @@ fn render(
                  which the plugin may not contact yet. To allow it:\n\n\
                  1. In Settings, expand **Plugins** in the sidebar and pick **npm Version Hover**, or search Settings for *Private registry*.\n\
                  2. Enter `{source}` in **Private registry** and apply.\n\
-                 3. Approve `{source}` in the dialog that follows.\n\n\
-                 If approving fails, first allow the optional permission `net:setting:privateRegistry` \
-                 under the plugin's permissions in Settings › Plugins › Installed."
+                 3. In the dialog that follows, click **Allow** (the default button is Deny).\n\n\
+                 Already set? Approve it under the plugin's permissions in Settings › Plugins › Installed, \
+                 turning on the optional permission `net:setting:privateRegistry` first if it is off."
             ),
             Some(Failure::Other(e)) => {
                 format!("{title}\n\nCouldn't look it up on {source}: {}", escape(e))

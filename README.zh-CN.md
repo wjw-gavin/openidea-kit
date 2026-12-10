@@ -31,15 +31,32 @@ scripts/link.sh npm-version-hover
 
 需要先允许插件访问这个仓库：
 
-1. 打开 **Settings › Plugins › npm Version Hover**。
-2. 把 **Private registry** 填成 `.npmrc` 里的仓库地址（也可以只填主机名，如 `npm.acme.example`）。
-3. 点应用，在随后弹出的对话框里批准这个主机。
+1. 在 Settings 左侧目录里展开 **Plugins**，选 **npm Version Hover**（也可以在设置的搜索框里搜 *Private registry*）。
+2. 把 **Private registry** 填成 `.npmrc` 里的仓库地址（也可以只填主机名，如 `npm.acme.example`），点应用。
+3. 弹出对话框 “Allow npm Version Hover to connect to npm.acme.example?”，点 **Allow**。**注意默认高亮的按钮是 Deny**，直接回车或点高亮按钮都会拒绝。
 
 没配置之前，悬浮在这类包上会提示该填哪个主机。注意：
 
 - 只读取项目里的 `.npmrc`，不读 `~/.npmrc`（读取项目外的文件需要高风险权限），请把 registry 配置写进项目的 `.npmrc`。
 - 不支持需要登录才能读取包信息的仓库。需要 VPN 的内网仓库，开着 VPN 时可用。
 - 设置项一次只能填一个主机，改了以后需要重新批准。
+
+#### 常见问题
+
+**填了 Private registry，悬浮还是提示插件不能访问？**
+主机填了但没批准：对话框被关掉了，或者点了默认的 **Deny**。打开 **Settings › Plugins › Installed › npm Version Hover**，在 Permissions 里找到 `net:setting:privateRegistry` 这一行，下面会写着设置里现在填的主机，旁边有 **Approve** 按钮，点它即可，不用重填。
+
+**点批准失败，或者没有 Approve 按钮？**
+可选权限 `net:setting:privateRegistry` 没开。在同一个页面的 Permissions 里勾上它（安装时也可以勾），再批准主机。
+
+**插件详情页里的 Settings 点不动，设置在哪？**
+那一栏只是列出插件有哪些设置页，不是入口。设置页在 Settings 左侧目录 **Plugins › npm Version Hover**，或者在设置里搜 *Private registry*。
+
+**悬浮时显示 “Looking up the latest version… hover again in a moment”？**
+查一次仓库要几百毫秒，而 IDE 只给悬浮 50 毫秒，并且悬浮框显示后插件无法再更新它。过一两秒再悬浮一次即可。只有在插件启动前就已经打开的文件里，第一次悬浮会遇到这种情况，之后插件会在后台把整个文件的依赖都查好。
+
+**私有包提示 “Couldn't look it up on …”？**
+仓库没有响应。内网仓库请检查 VPN 是否开着。需要登录才能读取包信息的仓库不支持。
 
 详见 [npm Version Hover 的说明](./plugins/npm-version-hover/README.md)。
 

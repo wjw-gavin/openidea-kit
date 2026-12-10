@@ -30,19 +30,15 @@ Public packages need nothing more. For a private registry (an internal Artifacto
 Nexus or Verdaccio, a mirror), the plugin needs your permission to contact its host:
 
 1. In Settings, expand **Plugins** in the sidebar and pick **npm Version Hover** (or
-   search Settings for *Private registry*). The Settings entry on the plugin's details
-   page only lists the page; it isn't a link.
+   search Settings for *Private registry*).
 2. Set **Private registry** to the registry URL from `.npmrc` (or just its host, such as
-   `npm.acme.example`).
-3. Apply, and approve the host in the dialog that follows.
+   `npm.acme.example`), and apply.
+3. A dialog asks "Allow npm Version Hover to connect to npm.acme.example?". Click
+   **Allow**: the highlighted default button is **Deny**.
 
 Until then, hovering a package of that registry tells you which host to set. The
-optional permission `net:setting:privateRegistry` must be allowed (it can be ticked when
-installing, or later under the plugin's permissions in **Settings › Plugins ›
-Installed**); without it the approval fails. The
-setting holds one host at a time; changing it asks for approval again. A value that
-didn't come through the Settings page (a hand-edited or project settings file) shows
-as pending under the plugin's permissions, with an **Approve** button.
+setting holds one host at a time; changing it asks for approval again. If it doesn't
+work, see the [FAQ](#faq).
 
 Limits:
 
@@ -63,6 +59,34 @@ later; the hovered package goes first, the rest of the file follows. Answers are
 kept for an hour.
 
 Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies.
+
+## FAQ
+
+**I set Private registry, but the hover still says the plugin may not contact it.**
+The host is set but not approved: the dialog was closed or answered with **Deny**, its
+default button. Open **Settings › Plugins › Installed › npm Version Hover**. Under
+Permissions, the `net:setting:privateRegistry` row says the setting now holds your host
+and has an **Approve** button: click it. A value that didn't come through the Settings
+page (a hand-edited or project settings file) waits there too.
+
+**Approving fails, or there's no Approve button.**
+The optional permission `net:setting:privateRegistry` is off. Tick it under the plugin's
+Permissions in **Settings › Plugins › Installed** (or when installing), then approve the
+host.
+
+**The Settings entry on the plugin's page does nothing. Where is the setting?**
+That entry only lists the plugin's settings page. The page is in the Settings sidebar,
+under **Plugins › npm Version Hover**; or search Settings for *Private registry*.
+
+**A hover says "Looking up the latest version… hover again in a moment".**
+A registry takes longer than the 50 ms a hover gets, and OpenIDEA can't update a hover
+once it's shown. Hover again a second later. You see it on the first hover in a file
+that was already open when the plugin started; the rest of the file is then looked up
+in the background.
+
+**A private package says "Couldn't look it up on …".**
+The registry didn't answer. For an internal registry, check the VPN. Registries that
+need a login to read package metadata aren't supported.
 
 ## Permissions
 
