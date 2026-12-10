@@ -49,10 +49,13 @@ Limits:
 
 ## How it checks
 
-A hover has 50 ms, so it never waits for the network. Packages are looked up in the
-background when a `package.json` is opened, focused or saved, and when you hover one
-that isn't cached yet (it goes first in the queue: hover again a moment later).
-Answers are kept for an hour.
+OpenIDEA gives a hover 50 ms and has no way to update a hover once shown, so the
+plugin never waits for the network while you hover. Every dependency of a
+`package.json` is looked up in the background when the file is opened, focused or
+saved, or when you first hover one that isn't cached yet (a file that was already
+open when the plugin started). That hover says "Looking up…": hover again a moment
+later; the hovered package goes first, the rest of the file follows. Answers are
+kept for an hour.
 
 Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies.
 

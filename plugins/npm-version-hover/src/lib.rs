@@ -3,7 +3,8 @@
 //!
 //! Hovers get 50 ms, so the registry is never asked from a hover. Lookups run
 //! from events (opening, focusing or saving a package.json) and from a timer a
-//! hover sets on a cache miss, a few packages per call so hovers can interleave.
+//! hover sets on a cache miss, for about a second per call so hovers can
+//! interleave.
 //! Results live in plugin storage for an hour.
 
 mod manifest;
@@ -27,9 +28,10 @@ const FRESH_FOR_SECS: u64 = 60 * 60;
 const KEY_PREFIX: &str = "pkg:";
 const TIMER: &str = "lookup";
 const TIMER_DELAY_MS: u32 = 250;
-// Event and timer calls are cut off at 5 s: stop starting requests at 2.5 s and
-// make sure the last one gives up before 4.5 s.
-const BATCH_START_LIMIT_MS: u32 = 2_500;
+// Hovers wait while a batch runs and are dropped after 50 ms, so batches stay
+// short. Event and timer calls are cut off at 5 s: the last request gives up
+// before 4.5 s.
+const BATCH_START_LIMIT_MS: u32 = 1_000;
 const BATCH_END_LIMIT_MS: u32 = 4_500;
 const REQUEST_TIMEOUT_MS: u32 = 4_000;
 const DESCRIPTION_MAX_CHARS: usize = 300;
@@ -335,16 +337,18 @@ impl NpmVersionHover {
         }
     }
 
-    /// Queues the packages of a manifest that aren't fresh in the cache.
-    fn queue_manifest(&mut self, path: &str) {
+    fn queue_manifest_file(&mut self, path: &str) {
         let Some(project) = host::project_of(path) else {
             return;
         };
-        let Ok(text) = project.read_file(path) else {
-            return;
-        };
-        let registries = registries_for(path);
-        for dep in manifest::dependencies(&text) {
+        if let Ok(text) = project.read_file(path) {
+            self.queue_manifest(&registries_for(path), &text);
+        }
+    }
+
+    /// Queues the packages of a manifest that aren't fresh in the cache.
+    fn queue_manifest(&mut self, registries: &Registries, text: &str) {
+        for dep in manifest::dependencies(text) {
             if !valid_name(&dep.name) || !from_registry(&dep.spec) {
                 continue;
             }
@@ -424,7 +428,7 @@ impl Plugin for NpmVersionHover {
             }
         }
         for path in manifests {
-            self.queue_manifest(path);
+            self.queue_manifest_file(path);
         }
         self.drain();
     }
@@ -445,10 +449,14 @@ impl HoverProvider for NpmVersionHover {
         if !valid_name(&dep.name) || !from_registry(&dep.spec) {
             return None;
         }
-        let registry = registries_for(&doc.path).for_package(&dep.name).to_string();
+        let registries = registries_for(&doc.path);
+        let registry = registries.for_package(&dep.name).to_string();
         let key = cache_key(&registry, &dep.name);
         let info = cached(&key);
         if !info.as_ref().is_some_and(Info::fresh) {
+            // A file open before the plugin started sends no event: the first
+            // miss looks up the whole file, the hovered package first.
+            self.queue_manifest(&registries, &doc.text);
             self.enqueue(&registry, &dep.name, true);
             self.schedule();
         }
@@ -589,7 +597,7 @@ mod tests {
     }
 
     #[test]
-    fn a_hover_on_a_miss_queues_the_package_first_and_sets_a_timer() {
+    fn a_hover_on_a_miss_looks_up_the_whole_file_hovered_package_first() {
         let (mock, asked) = host();
         let mut plugin = NpmVersionHover::default();
         let first = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
@@ -600,7 +608,15 @@ mod tests {
         );
         assert!(mock.timers().contains_key(TIMER));
         plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
-        assert_eq!(*asked.borrow(), [format!("{DEFAULT_REGISTRY}vue/latest")]);
+        assert_eq!(
+            *asked.borrow(),
+            [
+                format!("{DEFAULT_REGISTRY}vue/latest"),
+                format!("{PRIVATE}@acme/ui/latest"),
+                format!("{DEFAULT_REGISTRY}left-pad/latest"),
+            ],
+            "a file open before the plugin started still gets looked up"
+        );
         assert!(
             plugin
                 .hover(&doc(), at(3, 6))
@@ -608,6 +624,59 @@ mod tests {
                 .markdown
                 .contains("latest `3.5.47`")
         );
+    }
+
+    #[test]
+    fn a_stale_entry_is_shown_while_it_is_looked_up_again() {
+        let (mock, asked) = host();
+        let old = Info {
+            latest: Some("3.0.0".into()),
+            at: now() - FRESH_FOR_SECS - 1,
+            ..Info::default()
+        };
+        host::storage::set(&cache_key(DEFAULT_REGISTRY, "vue"), &old.to_json()).unwrap();
+        let mut plugin = NpmVersionHover::default();
+        let first = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
+        assert!(first.contains("latest `3.0.0`"), "{first}");
+        assert!(mock.timers().contains_key(TIMER));
+        plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
+        assert_eq!(asked.borrow()[0], format!("{DEFAULT_REGISTRY}vue/latest"));
+        let second = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
+        assert!(second.contains("latest `3.5.47`"), "{second}");
+    }
+
+    #[test]
+    fn a_batch_stops_starting_requests_after_its_time_budget() {
+        let (mock, _) = host();
+        let timeouts = Rc::new(RefCell::new(Vec::new()));
+        let seen = timeouts.clone();
+        mock.on_fetch(move |req| {
+            seen.borrow_mut().push(req.timeout_ms);
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            Ok(HttpResponse {
+                status: 404,
+                ..Default::default()
+            })
+        });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        {
+            let timeouts = timeouts.borrow();
+            assert_eq!(timeouts.len(), 2, "a third request would start after 1 s");
+            assert_eq!(timeouts[0], Some(REQUEST_TIMEOUT_MS));
+            assert!(
+                timeouts[1].unwrap() <= BATCH_END_LIMIT_MS - 600,
+                "the last request ends before the 5 s cut-off: {timeouts:?}"
+            );
+        }
+        assert!(
+            mock.timers().contains_key(TIMER),
+            "the rest waits for the timer"
+        );
+        plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
+        assert_eq!(timeouts.borrow().len(), 3);
+        let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
+        assert_eq!(pad, "**left-pad**\n\nNot found on registry.npmjs.org.");
     }
 
     #[test]
