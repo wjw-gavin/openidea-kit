@@ -2,8 +2,8 @@
 # Builds plugins/<name>/dist/plugin.wasm for the named plugins, or for all of them.
 # A linked plugin reloads by itself when its dist/plugin.wasm changes.
 #
-#   scripts/build.sh              # every plugin
-#   scripts/build.sh npm-hover    # one plugin
+#   scripts/build.sh                      # every plugin
+#   scripts/build.sh npm-version-hover    # one plugin
 set -eu
 cd "$(dirname "$0")/.."
 export PATH="$HOME/.cargo/bin:$PATH"

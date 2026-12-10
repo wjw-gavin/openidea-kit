@@ -2,8 +2,8 @@
 # Links plugins into OpenIDEA for development, as `openidea-plugin link` does, so the
 # IDE loads them from this folder and reloads them after each build.
 #
-#   scripts/link.sh npm-hover            # link
-#   scripts/link.sh --unlink npm-hover   # unlink
+#   scripts/link.sh npm-version-hover            # link
+#   scripts/link.sh --unlink npm-version-hover   # unlink
 #
 # Then open Settings › Plugins › Installed › "Linked for development" and allow the plugin.
 set -eu

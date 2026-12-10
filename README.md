@@ -7,17 +7,17 @@ to sandboxed WebAssembly components — managed as a Cargo workspace monorepo.
 
 ## Plugins
 
-| Plugin                                  | Description                                                                                       |
-| --------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| [npm Version Hover](./plugins/npm-hover) | Hover a dependency in `package.json` for its latest version, like VS Code; private registries via `.npmrc` |
+| Plugin                                           | Description                                                                                                |
+| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
+| [npm Version Hover](./plugins/npm-version-hover) | Hover a dependency in `package.json` for its latest version, like VS Code; private registries via `.npmrc` |
 
 ## Install
 
 The plugins aren't on the marketplace yet. Build one and link it:
 
 ```bash
-scripts/build.sh npm-hover
-scripts/link.sh npm-hover
+scripts/build.sh npm-version-hover
+scripts/link.sh npm-version-hover
 ```
 
 Then in OpenIDEA open **Settings › Plugins › Installed › Linked for development**, select the

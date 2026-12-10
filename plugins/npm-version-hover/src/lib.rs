@@ -65,7 +65,7 @@ impl Info {
 }
 
 #[derive(Default)]
-pub struct NpmHover {
+pub struct NpmVersionHover {
     /// Subscribing fails until `events` is granted, so it is retried on each batch.
     subscribed: bool,
     /// (registry, package) still to look up; hovered packages go first.
@@ -302,7 +302,7 @@ fn on(range: &Range, at: Position) -> bool {
         && at.character <= range.end.character + 1
 }
 
-impl NpmHover {
+impl NpmVersionHover {
     fn subscribe(&mut self) {
         if self.subscribed {
             return;
@@ -385,7 +385,7 @@ impl NpmHover {
                 Err(e) => {
                     host::log(
                         LogLevel::Warn,
-                        &format!("npm hover: {name} on {}: {e}", host_of(&registry)),
+                        &format!("npm-version-hover: {name} on {}: {e}", host_of(&registry)),
                     );
                     self.errors.insert(key, Failure::Other(e.to_string()));
                 }
@@ -395,7 +395,7 @@ impl NpmHover {
     }
 }
 
-impl Plugin for NpmHover {
+impl Plugin for NpmVersionHover {
     fn activate(&mut self, _ctx: &Context) -> Result<(), Error> {
         self.subscribe();
         Ok(())
@@ -430,7 +430,7 @@ impl Plugin for NpmHover {
     }
 }
 
-impl HoverProvider for NpmHover {
+impl HoverProvider for NpmVersionHover {
     fn hover(&mut self, doc: &Document, at: Position) -> Option<Hover> {
         if !is_manifest(&doc.path) {
             return None;
@@ -464,7 +464,7 @@ impl HoverProvider for NpmHover {
     }
 }
 
-register_plugin!(NpmHover, hover);
+register_plugin!(NpmVersionHover, hover);
 
 #[cfg(test)]
 mod tests {
@@ -527,7 +527,7 @@ mod tests {
     #[test]
     fn opening_a_manifest_looks_up_each_registry_package_once_in_its_registry() {
         let (mock, asked) = host();
-        let mut plugin = NpmHover::default();
+        let mut plugin = NpmVersionHover::default();
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
         assert_eq!(
             *asked.borrow(),
@@ -550,7 +550,7 @@ mod tests {
     #[test]
     fn hover_shows_latest_status_installed_and_links() {
         let (mock, _) = host();
-        let mut plugin = NpmHover::default();
+        let mut plugin = NpmVersionHover::default();
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
 
         let vue = plugin.hover(&doc(), at(3, 6)).expect("hover on the name");
@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn a_hover_on_a_miss_queues_the_package_first_and_sets_a_timer() {
         let (mock, asked) = host();
-        let mut plugin = NpmHover::default();
+        let mut plugin = NpmVersionHover::default();
         let first = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
         assert!(first.contains("Looking up"), "{first}");
         assert!(
@@ -619,7 +619,7 @@ mod tests {
                 ..Default::default()
             })
         });
-        let mut plugin = NpmHover::default();
+        let mut plugin = NpmVersionHover::default();
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
         assert!(mock.storage().is_empty());
         let text = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
@@ -641,7 +641,7 @@ mod tests {
         ]);
         mock.add_file(PATH, MANIFEST);
         mock.add_file("/project/.npmrc", NPMRC);
-        let mut plugin = NpmHover::default();
+        let mut plugin = NpmVersionHover::default();
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
         let text = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
         assert!(

@@ -6,17 +6,17 @@
 
 ## 插件
 
-| 插件                                    | 说明                                                                          |
-| --------------------------------------- | ----------------------------------------------------------------------------- |
-| [npm Version Hover](./plugins/npm-hover) | 在 `package.json` 里悬浮依赖即可查看最新版本，效果同 VS Code；通过 `.npmrc` 支持私有仓库 |
+| 插件                                             | 说明                                                                                      |
+| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
+| [npm Version Hover](./plugins/npm-version-hover) | 在 `package.json` 里悬浮依赖即可查看最新版本，效果同 VS Code；通过 `.npmrc` 支持私有仓库 |
 
 ## 安装
 
 插件还没有上架插件市场，先在本地编译并链接：
 
 ```bash
-scripts/build.sh npm-hover
-scripts/link.sh npm-hover
+scripts/build.sh npm-version-hover
+scripts/link.sh npm-version-hover
 ```
 
 然后在 OpenIDEA 里打开 **Settings › Plugins › Installed › Linked for development**，选中插件，点 **Review Permissions…**，再点 **Allow**。链接的插件直接从本仓库目录读取，每次重新编译后会自动重新加载。
@@ -41,7 +41,7 @@ scripts/link.sh npm-hover
 - 不支持需要登录才能读取包信息的仓库。需要 VPN 的内网仓库，开着 VPN 时可用。
 - 设置项一次只能填一个主机，改了以后需要重新批准。
 
-详见 [npm Version Hover 的说明](./plugins/npm-hover/README.md)。
+详见 [npm Version Hover 的说明](./plugins/npm-version-hover/README.md)。
 
 ## 目录结构
 

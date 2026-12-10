@@ -1,9 +1,9 @@
-id = "wjw-gavin.npm-hover"
+id = "wjw-gavin.npm-version-hover"
 name = "npm Version Hover"
 version = "0.1.0"
 description = "Hover a dependency in package.json to see its latest version, description and links, like VS Code. Nothing is drawn in the editor otherwise. Honours scoped registries from the project's .npmrc."
 authors = ["Gavin"]
-homepage = "https://github.com/wjw-gavin/openidea-kit/tree/main/plugins/npm-hover"
+homepage = "https://github.com/wjw-gavin/openidea-kit/tree/main/plugins/npm-version-hover"
 license = "MIT"
 change-notes = "0.1.0: first release. Hover with latest version, range status, installed version and links; scoped registries from .npmrc."
 categories = ["tools"]
