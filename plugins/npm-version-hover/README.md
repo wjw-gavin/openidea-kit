@@ -29,8 +29,9 @@ from the `.npmrc` files between the project root and the `package.json`, for exa
 Public packages need nothing more. For a private registry (an internal Artifactory,
 Nexus or Verdaccio, a mirror), the plugin needs your permission to contact its host:
 
-1. Open **Settings › Plugins › npm Version Hover** (or search Settings for
-   *Private registry*).
+1. In Settings, expand **Plugins** in the sidebar and pick **npm Version Hover** (or
+   search Settings for *Private registry*). The Settings entry on the plugin's details
+   page only lists the page; it isn't a link.
 2. Set **Private registry** to the registry URL from `.npmrc` (or just its host, such as
    `npm.acme.example`).
 3. Apply, and approve the host in the dialog that follows.

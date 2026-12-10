@@ -245,7 +245,7 @@ fn render(
             Some(Failure::NotAllowed) => format!(
                 "{title}\n\nThis package comes from the private registry `{source}` (set in `.npmrc`), \
                  which the plugin may not contact yet. To allow it:\n\n\
-                 1. Open **Settings › Plugins › npm Version Hover**, or search Settings for *Private registry*.\n\
+                 1. In Settings, expand **Plugins** in the sidebar and pick **npm Version Hover**, or search Settings for *Private registry*.\n\
                  2. Enter `{source}` in **Private registry** and apply.\n\
                  3. Approve `{source}` in the dialog that follows.\n\n\
                  If approving fails, first allow the optional permission `net:setting:privateRegistry` \
