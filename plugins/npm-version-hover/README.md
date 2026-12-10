@@ -29,12 +29,16 @@ from the `.npmrc` files between the project root and the `package.json`, for exa
 Public packages need nothing more. For a private registry (an internal Artifactory,
 Nexus or Verdaccio, a mirror), the plugin needs your permission to contact its host:
 
-1. Open **Settings › Plugins › npm Version Hover**.
+1. Open **Settings › Plugins › npm Version Hover** (or search Settings for
+   *Private registry*).
 2. Set **Private registry** to the registry URL from `.npmrc` (or just its host, such as
    `npm.acme.example`).
 3. Apply, and approve the host in the dialog that follows.
 
 Until then, hovering a package of that registry tells you which host to set. The
+optional permission `net:setting:privateRegistry` must be allowed (it can be ticked when
+installing, or later under the plugin's permissions in **Settings › Plugins ›
+Installed**); without it the approval fails. The
 setting holds one host at a time; changing it asks for approval again. A value that
 didn't come through the Settings page (a hand-edited or project settings file) shows
 as pending under the plugin's permissions, with an **Approve** button.

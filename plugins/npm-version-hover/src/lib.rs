@@ -243,8 +243,13 @@ fn render(
                 )
             }
             Some(Failure::NotAllowed) => format!(
-                "{title}\n\n.npmrc maps this package to `{source}`, which the plugin may not contact yet. \
-                 Set **Private registry** to `{source}` in Settings › Plugins › npm Version Hover, then approve the host."
+                "{title}\n\nThis package comes from the private registry `{source}` (set in `.npmrc`), \
+                 which the plugin may not contact yet. To allow it:\n\n\
+                 1. Open **Settings › Plugins › npm Version Hover**, or search Settings for *Private registry*.\n\
+                 2. Enter `{source}` in **Private registry** and apply.\n\
+                 3. Approve `{source}` in the dialog that follows.\n\n\
+                 If approving fails, first allow the optional permission `net:setting:privateRegistry` \
+                 under the plugin's permissions in Settings › Plugins › Installed."
             ),
             Some(Failure::Other(e)) => {
                 format!("{title}\n\nCouldn't look it up on {source}: {}", escape(e))
@@ -714,7 +719,7 @@ mod tests {
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
         let text = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
         assert!(
-            text.contains("Set **Private registry** to `npm.acme.test`"),
+            text.contains("2. Enter `npm.acme.test` in **Private registry** and apply."),
             "{text}"
         );
     }
