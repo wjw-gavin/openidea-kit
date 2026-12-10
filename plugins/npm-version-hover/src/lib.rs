@@ -171,12 +171,21 @@ fn installed_version(manifest_path: &str, name: &str) -> Option<String> {
     json["version"].as_str().map(str::to_string)
 }
 
+/// Package authors write the homepage: a link target must not be able to end
+/// the Markdown link and add its own (an image that phones home, say).
+fn safe_url(url: &str) -> bool {
+    (url.starts_with("https://") || url.starts_with("http://"))
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "()<>[]\"'`\\".contains(c))
+}
+
 /// `git+https://github.com/a/b.git` → `https://github.com/a/b`.
 fn repository_url(json: &serde_json::Value) -> Option<String> {
     let url = json.as_str().or_else(|| json["url"].as_str())?;
     let url = url.strip_prefix("git+").unwrap_or(url);
     let url = url.strip_suffix(".git").unwrap_or(url);
-    url.starts_with("https://").then(|| url.to_string())
+    (url.starts_with("https://") && safe_url(url)).then(|| url.to_string())
 }
 
 fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Error> {
@@ -190,12 +199,13 @@ fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Error
                 .map_err(|e| Error::Failed(format!("bad JSON: {e}")))?;
             let homepage = json["homepage"]
                 .as_str()
-                .filter(|h| h.starts_with("http"))
+                .filter(|h| safe_url(h))
                 .map(str::to_string)
                 .or_else(|| repository_url(&json["repository"]));
+            // One line: a newline could start a list or a heading.
             let description = json["description"]
                 .as_str()
-                .map(|d| d.trim())
+                .map(|d| d.split_whitespace().collect::<Vec<_>>().join(" "))
                 .filter(|d| !d.is_empty())
                 .map(|d| d.chars().take(DESCRIPTION_MAX_CHARS).collect());
             Ok(Info {
@@ -226,6 +236,11 @@ fn escape(text: &str) -> String {
     out
 }
 
+/// Inline code that a backtick in `text` can't end early.
+fn code(text: &str) -> String {
+    format!("`{}`", text.replace('`', "'"))
+}
+
 fn render(
     dep: &Dependency,
     registry: &str,
@@ -235,56 +250,64 @@ fn render(
 ) -> String {
     let title = format!("**{}**", escape(&dep.name));
     let source = host_of(registry);
+    let host = code(source);
     let Some(info) = info else {
         return match error {
             Some(Failure::NotAllowed) if registry == DEFAULT_REGISTRY => {
                 format!(
-                    "{title}\n\nCouldn't look it up: the permission `net:{source}` is not granted."
+                    "{title}\n\nCouldn't look it up: the permission {} is not granted.",
+                    code(&format!("net:{source}"))
                 )
             }
             Some(Failure::NotAllowed) => format!(
-                "{title}\n\nThis package comes from the private registry `{source}` (set in `.npmrc`), \
+                "{title}\n\nThis package comes from the private registry {host} (set in `.npmrc`), \
                  which the plugin may not contact yet. To allow it:\n\n\
                  1. In Settings, expand **Plugins** in the sidebar and pick **npm Version Hover**, or search Settings for *Private registry*.\n\
-                 2. Enter `{source}` in **Private registry** and apply.\n\
+                 2. Enter {host} in **Private registry** and apply.\n\
                  3. In the dialog that follows, click **Allow** (the default button is Deny).\n\n\
                  Already set? Approve it under the plugin's permissions in Settings › Plugins › Installed, \
                  turning on the optional permission `net:setting:privateRegistry` first if it is off."
             ),
             Some(Failure::Other(e)) => {
-                format!("{title}\n\nCouldn't look it up on {source}: {}", escape(e))
+                format!(
+                    "{title}\n\nCouldn't look it up on {}: {}",
+                    escape(source),
+                    escape(e)
+                )
             }
             None => format!(
-                "{title}\n\nLooking up the latest version on {source}… hover again in a moment."
+                "{title}\n\nLooking up the latest version on {}… hover again in a moment.",
+                escape(source)
             ),
         };
     };
     let Some(latest) = &info.latest else {
-        return format!("{title}\n\nNot found on {source}.");
+        return format!("{title}\n\nNot found on {}.", escape(source));
     };
 
-    let mut parts = vec![format!("{title} · latest `{latest}`")];
+    let mut parts = vec![format!("{title} · latest {}", code(latest))];
     if let Some(description) = &info.description {
         parts.push(escape(description));
     }
 
     let spec = dep.spec.trim();
+    let (spec_code, latest_code) = (code(spec), code(latest));
     let status = match (Spec::parse(spec), Version::parse(latest)) {
         (Some(s), Some(v)) => match s.status(&v) {
-            Status::UpToDate => format!("`{spec}` is up to date"),
+            Status::UpToDate => format!("{spec_code} is up to date"),
             Status::InRange => format!(
-                "`{spec}` already allows `{latest}` ({} update)",
+                "{spec_code} already allows {latest_code} ({} update)",
                 s.base.bump(&v)
             ),
             Status::Outdated => format!(
-                "`{latest}` is a **{}** update, outside `{spec}`",
+                "{latest_code} is a **{}** update, outside {spec_code}",
                 s.base.bump(&v)
             ),
         },
-        _ => format!("Declared `{spec}`"),
+        _ => format!("Declared {spec_code}"),
     };
     parts.push(match installed {
-        Some(v) => format!("{status} · installed `{v}`"),
+        Some(v) => format!("{status} · installed {}", code(v)),
         None => status,
     });
 
@@ -295,7 +318,7 @@ fn render(
     if registry == DEFAULT_REGISTRY {
         links.push(format!("[npm](https://www.npmjs.com/package/{})", dep.name));
     } else {
-        links.push(format!("from {source}"));
+        links.push(format!("from {}", escape(source)));
     }
     parts.push(links.join(" · "));
     parts.join("\n\n")
@@ -682,6 +705,23 @@ mod tests {
         assert_eq!(timeouts.borrow().len(), 3);
         let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
         assert_eq!(pad, "**left-pad**\n\nNot found on registry.npmjs.org.");
+    }
+
+    #[test]
+    fn registry_text_cannot_break_out_of_the_hover_markdown() {
+        let (mock, _) = host();
+        mock.on_fetch(|_| {
+            let body = r#"{"version":"1.3.1`","description":"Pads.\n===\n- item","homepage":"https://x.test/) ![p](https://track.test/p.png"}"#;
+            Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec(), ..Default::default() })
+        });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
+        assert_eq!(
+            pad,
+            "**left-pad** · latest `1.3.1'`\n\nPads. === - item\n\nDeclared `1.3.0`\n\n[npm](https://www.npmjs.com/package/left-pad)",
+            "no homepage link, a one-line description, a closed code span"
+        );
     }
 
     #[test]

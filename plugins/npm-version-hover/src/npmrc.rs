@@ -14,10 +14,21 @@ fn normalize(url: &str) -> Option<String> {
     if !(url.starts_with("https://") || url.starts_with("http://")) || url.contains("${") {
         return None;
     }
-    Some(if url.ends_with('/') {
-        url.to_string()
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    // The plugin doesn't log in: credentials in the URL must not reach the
+    // hover, the log or the cache keys.
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    if host.is_empty() {
+        return None;
+    }
+    let path = path.trim_end_matches('/');
+    Some(if path.is_empty() {
+        format!("{scheme}://{host}/")
     } else {
-        format!("{url}/")
+        format!("{scheme}://{host}/{path}/")
     })
 }
 
@@ -78,7 +89,8 @@ mod tests {
         );
         assert_eq!(r.for_package("vue"), DEFAULT_REGISTRY);
         assert_eq!(r.for_package("@vitejs/plugin-vue"), DEFAULT_REGISTRY);
-        r.merge("registry = https://mirror.example.com\n@acme:registry=${ACME_REGISTRY}\n");
+        r.merge("registry = https://mirror.example.com\n@acme:registry=${ACME_REGISTRY}\n@corp:registry=https://me:s3cret@npm.corp.test/repo\n");
+        assert_eq!(r.for_package("@corp/x"), "https://npm.corp.test/repo/");
         assert_eq!(r.for_package("vue"), "https://mirror.example.com/");
         assert_eq!(
             r.for_package("@acme/ui"),

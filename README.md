@@ -13,7 +13,10 @@ to sandboxed WebAssembly components — managed as a Cargo workspace monorepo.
 
 ## Install
 
-The plugins aren't on the marketplace yet. Build one and link it:
+From the marketplace: **Settings › Plugins › Marketplace**, search for the plugin's name,
+install, and allow the permissions it asks for.
+
+To try a change, build the plugin and link it:
 
 ```bash
 scripts/build.sh npm-version-hover

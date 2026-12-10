@@ -12,7 +12,9 @@
 
 ## 安装
 
-插件还没有上架插件市场，先在本地编译并链接：
+从插件市场安装：打开 **Settings › Plugins › Marketplace**，搜索插件名称，安装并允许它申请的权限。
+
+想试用改动时，在本地编译并链接：
 
 ```bash
 scripts/build.sh npm-version-hover
