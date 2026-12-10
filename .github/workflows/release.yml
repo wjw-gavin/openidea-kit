@@ -1,0 +1,110 @@
+name: Release
+
+# Push a tag `<plugin>-v<version>` (version = plugin.toml's) to build, sign and
+# publish that plugin as a GitHub release, e.g. npm-version-hover-v0.1.0.
+on:
+  push:
+    tags:
+      - '*-v[0-9]*'
+
+permissions:
+  contents: write
+
+env:
+  OPENIDEA_VERSION: v0.1.59
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Resolve the plugin from the tag
+        id: plugin
+        run: |
+          tag="$GITHUB_REF_NAME"
+          name="${tag%-v*}"
+          version="${tag##*-v}"
+          dir="plugins/$name"
+          if [ ! -f "$dir/plugin.toml" ]; then
+            echo "::error::tag $tag names no plugin ($dir/plugin.toml is missing)"
+            exit 1
+          fi
+          manifest_version=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$dir/plugin.toml" | head -n 1)
+          if [ "$manifest_version" != "$version" ]; then
+            echo "::error::tag version $version differs from $dir/plugin.toml ($manifest_version)"
+            exit 1
+          fi
+          id=$(sed -n 's/^id = "\(.*\)"$/\1/p' "$dir/plugin.toml" | head -n 1)
+          {
+            echo "name=$name"
+            echo "version=$version"
+            echo "dir=$dir"
+            echo "id=$id"
+            echo "publisher=${id%%.*}"
+            echo "package=$id-$version.oiplugin"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Install the toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --workspace
+
+      - name: Build
+        run: scripts/build.sh "${{ steps.plugin.outputs.name }}"
+
+      - name: Get openidea-plugin
+        run: |
+          curl -fsSL "https://github.com/l0ng-ai/openidea/releases/download/${OPENIDEA_VERSION}/openidea-plugin-linux-x86_64.gz" \
+            | gunzip > "$RUNNER_TEMP/openidea-plugin"
+          chmod +x "$RUNNER_TEMP/openidea-plugin"
+
+      - name: Sign and pack
+        env:
+          PUBLISHER_KEY: ${{ secrets.OPENIDEA_PUBLISHER_KEY }}
+        run: |
+          if [ -z "$PUBLISHER_KEY" ]; then
+            echo "::error::the OPENIDEA_PUBLISHER_KEY secret is not set"
+            exit 1
+          fi
+          key="$RUNNER_TEMP/publisher.key"
+          (umask 077 && printf '%s' "$PUBLISHER_KEY" > "$key")
+          "$RUNNER_TEMP/openidea-plugin" pack "${{ steps.plugin.outputs.dir }}" \
+            --key "$key" --publisher "${{ steps.plugin.outputs.publisher }}" \
+            --out "${{ steps.plugin.outputs.package }}"
+          rm -f "$key"
+          "$RUNNER_TEMP/openidea-plugin" check "${{ steps.plugin.outputs.package }}"
+          unzip -p "${{ steps.plugin.outputs.package }}" SIGNATURE.json
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NAME: ${{ steps.plugin.outputs.name }}
+          VERSION: ${{ steps.plugin.outputs.version }}
+          ID: ${{ steps.plugin.outputs.id }}
+          PACKAGE: ${{ steps.plugin.outputs.package }}
+        run: |
+          sha=$(sha256sum "$PACKAGE" | cut -d ' ' -f 1)
+          echo "$sha  $PACKAGE" > "$PACKAGE.sha256"
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/${PACKAGE}"
+          notes=$(sed -n 's/^change-notes = "\(.*\)"$/\1/p' "plugins/$NAME/plugin.toml")
+          cat > notes.md <<EOF
+          ${notes}
+
+          Install: download \`${PACKAGE}\`, then in OpenIDEA use **Settings › Plugins** › gear menu › **Install Plugin from Package File…**
+
+          Entry for the community registry (\`plugins/${ID}.toml\`):
+
+          \`\`\`toml
+          [[versions]]
+          version = "${VERSION}"
+          package = "${url}"
+          sha256 = "${sha}"
+          \`\`\`
+          EOF
+          gh release create "$GITHUB_REF_NAME" "$PACKAGE" "$PACKAGE.sha256" \
+            --title "$NAME $VERSION" --notes-file notes.md

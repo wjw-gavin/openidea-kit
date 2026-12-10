@@ -9,6 +9,7 @@ change-notes = "0.1.0: first release. Hover with latest version, range status, i
 categories = ["tools"]
 engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
+icon = "icon.svg"
 activation = ["on-event:file-opened", "on-event:file-saved", "on-event:editor-focused"]
 
 [capabilities]

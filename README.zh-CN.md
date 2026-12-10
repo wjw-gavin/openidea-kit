@@ -81,6 +81,15 @@ scripts/new.sh my-plugin "My Plugin"
 
 CI 会执行同样的步骤，最后用官方的 `openidea-plugin check` 校验每个插件。
 
+### 发布插件
+
+插件用发布者 `wjw-gavin` 的密钥签名。密钥存在仓库的 Actions Secret `OPENIDEA_PUBLISHER_KEY` 里（请另外离线备份一份：密钥丢了无法找回，只能换新密钥）。
+
+1. 修改 `plugins/<name>/plugin.toml` 里的 `version`（和 `change-notes`），以及该插件 `Cargo.toml` 里的 `version`，提交并推送。
+2. 打 tag 并推送：`git tag <name>-v<version> && git push origin <name>-v<version>`。
+3. `Release` 工作流会测试、编译、签名、校验插件，然后发布 GitHub Release，附上 `<id>-<version>.oiplugin` 和它的 SHA-256。Release 说明里带有登记用的 `[[versions]]` 配置。
+4. 把这段配置通过 PR 加到 [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) 的 `plugins/<id>.toml`。合并后一小时内出现在插件市场。
+
 ### 升级 SDK
 
 同时修改 `Cargo.toml` 里 `openidea-plugin` 的 tag 和 `.github/workflows/ci.yml` 里的 `OPENIDEA_VERSION`，然后运行 `cargo update -p openidea-plugin`。插件 `plugin.toml` 里的 `engines.openidea` 表示它最低需要的插件 API 版本，详见[版本说明](https://github.com/l0ng-ai/openidea/blob/main/docs/en/plugins/versioning.mdx)。

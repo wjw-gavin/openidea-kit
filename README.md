@@ -64,6 +64,22 @@ scripts/new.sh my-plugin "My Plugin"
 
 CI runs the same steps, then validates each plugin with the official `openidea-plugin check`.
 
+### Releasing a plugin
+
+Plugins are signed with the publisher key of `wjw-gavin`. The key lives in the
+`OPENIDEA_PUBLISHER_KEY` Actions secret (keep an offline copy: a lost key can't be recovered,
+only replaced).
+
+1. Bump `version` (and `change-notes`) in `plugins/<name>/plugin.toml`, and `version` in its
+   `Cargo.toml`; commit and push.
+2. Tag and push: `git tag <name>-v<version> && git push origin <name>-v<version>`.
+3. The `Release` workflow tests, builds, signs and checks the plugin, then publishes a GitHub
+   release with `<id>-<version>.oiplugin` and its SHA-256. The release notes carry the
+   `[[versions]]` entry for the registry.
+4. Add that entry to `plugins/<id>.toml` in
+   [l0ng-ai/openidea-plugins](https://github.com/l0ng-ai/openidea-plugins) by pull request. The
+   marketplace picks it up within the hour of the merge.
+
 ### Updating the SDK
 
 Change the tag of `openidea-plugin` in `Cargo.toml` and `OPENIDEA_VERSION` in
