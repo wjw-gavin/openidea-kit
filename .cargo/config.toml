@@ -1,0 +1,3 @@
+[net]
+# The SDK comes from the large OpenIDEA repository; the git CLI fetches it faster.
+git-fetch-with-cli = true

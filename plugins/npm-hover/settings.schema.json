@@ -1,0 +1,10 @@
+{
+  "properties": {
+    "privateRegistry": {
+      "type": "string",
+      "title": "Private registry",
+      "default": "",
+      "description": "URL or host of the registry your .npmrc maps scoped packages to, such as https://npm.example.com/api/npm/repo/. OpenIDEA asks you to approve the host once you apply it; packages of that registry are looked up only after that."
+    }
+  }
+}

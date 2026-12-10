@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["plugins/*"]
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/wjw-gavin/openidea-kit"
+publish = false
+
+[workspace.dependencies]
+# The plugin SDK, pinned to an OpenIDEA release (v0.1.59 = plugin API 1.22).
+# Bump the tag together with OPENIDEA_VERSION in .github/workflows/ci.yml.
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.59" }
+serde_json = "1"
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
+codegen-units = 1
+panic = "abort"

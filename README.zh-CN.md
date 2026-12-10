@@ -1,0 +1,98 @@
+# openidea-kit
+
+简体中文 | [English](./README.md)
+
+[OpenIDEA](https://github.com/l0ng-ai/openidea) 插件合集：用 Rust 编写，编译成在沙箱里运行的 WebAssembly 组件，以 Cargo workspace 的 monorepo 方式管理。
+
+## 插件
+
+| 插件                                    | 说明                                                                          |
+| --------------------------------------- | ----------------------------------------------------------------------------- |
+| [npm Version Hover](./plugins/npm-hover) | 在 `package.json` 里悬浮依赖即可查看最新版本，效果同 VS Code；通过 `.npmrc` 支持私有仓库 |
+
+## 安装
+
+插件还没有上架插件市场，先在本地编译并链接：
+
+```bash
+scripts/build.sh npm-hover
+scripts/link.sh npm-hover
+```
+
+然后在 OpenIDEA 里打开 **Settings › Plugins › Installed › Linked for development**，选中插件，点 **Review Permissions…**，再点 **Allow**。链接的插件直接从本仓库目录读取，每次重新编译后会自动重新加载。
+
+### npm Version Hover：配置内网私有仓库
+
+公网 npm 上的包不需要任何配置。如果项目的 `.npmrc` 把某个 scope 指向内网仓库（Artifactory、Nexus、Verdaccio 或镜像），例如：
+
+```ini
+@acme:registry=https://npm.acme.example/api/npm/repo/
+```
+
+需要先允许插件访问这个仓库：
+
+1. 打开 **Settings › Plugins › npm Version Hover**。
+2. 把 **Private registry** 填成 `.npmrc` 里的仓库地址（也可以只填主机名，如 `npm.acme.example`）。
+3. 点应用，在随后弹出的对话框里批准这个主机。
+
+没配置之前，悬浮在这类包上会提示该填哪个主机。注意：
+
+- 只读取项目里的 `.npmrc`，不读 `~/.npmrc`（读取项目外的文件需要高风险权限），请把 registry 配置写进项目的 `.npmrc`。
+- 不支持需要登录才能读取包信息的仓库。需要 VPN 的内网仓库，开着 VPN 时可用。
+- 设置项一次只能填一个主机，改了以后需要重新批准。
+
+详见 [npm Version Hover 的说明](./plugins/npm-hover/README.md)。
+
+## 目录结构
+
+```
+plugins/<name>/
+  plugin.toml           插件清单：id、权限、贡献点
+  Cargo.toml            crate（编译目标 wasm32-wasip2 的 cdylib）
+  src/lib.rs            插件代码，单元测试跑在 SDK 自带的模拟宿主上
+  README.md, LICENSE    会被打进插件包
+  dist/plugin.wasm      编译产物（不提交）
+scripts/
+  build.sh [name…]              release 编译 → plugins/<name>/dist/plugin.wasm
+  link.sh [--unlink] <name…>    链接到本地 IDE / 取消链接
+  new.sh <name> [title]         新建一个插件
+```
+
+所有插件通过根目录 `Cargo.toml` 的 `[workspace.dependencies]` 依赖[插件 SDK](https://github.com/l0ng-ai/openidea/tree/main/sdk/rust/openidea-plugin)，版本固定在某个 OpenIDEA 发布 tag 上。
+
+## 开发
+
+需要先安装 [rustup](https://rustup.rs)；`rust-toolchain.toml` 会自动加上 `wasm32-wasip2` 编译目标。第一次编译要从 OpenIDEA 仓库拉取 SDK，会比较慢。
+
+```bash
+# 测试所有插件（本机运行，使用 SDK 的模拟宿主）
+cargo test --workspace
+
+# 格式化和 lint
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+
+# 编译所有插件，或只编译指定的插件
+scripts/build.sh
+
+# 新建插件
+scripts/new.sh my-plugin "My Plugin"
+```
+
+CI 会执行同样的步骤，最后用官方的 `openidea-plugin check` 校验每个插件。
+
+### 升级 SDK
+
+同时修改 `Cargo.toml` 里 `openidea-plugin` 的 tag 和 `.github/workflows/ci.yml` 里的 `OPENIDEA_VERSION`，然后运行 `cargo update -p openidea-plugin`。插件 `plugin.toml` 里的 `engines.openidea` 表示它最低需要的插件 API 版本，详见[版本说明](https://github.com/l0ng-ai/openidea/blob/main/docs/en/plugins/versioning.mdx)。
+
+## 文档
+
+- [插件快速上手](https://github.com/l0ng-ai/openidea/blob/main/docs/zh/plugins/quickstart.mdx)
+- [清单](https://github.com/l0ng-ai/openidea/blob/main/docs/zh/plugins/manifest.mdx) ·
+  [权限](https://github.com/l0ng-ai/openidea/blob/main/docs/zh/plugins/capabilities.mdx) ·
+  [语言功能](https://github.com/l0ng-ai/openidea/blob/main/docs/zh/plugins/guides/language-features.mdx)
+- [完整 API 参考（`plugins/README.md`）](https://github.com/l0ng-ai/openidea/blob/main/plugins/README.md)
+
+## License
+
+[MIT](./LICENSE)

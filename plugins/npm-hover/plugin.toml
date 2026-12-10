@@ -1,0 +1,30 @@
+id = "wjw-gavin.npm-hover"
+name = "npm Version Hover"
+version = "0.1.0"
+description = "Hover a dependency in package.json to see its latest version, description and links, like VS Code. Nothing is drawn in the editor otherwise. Honours scoped registries from the project's .npmrc."
+authors = ["Gavin"]
+homepage = "https://github.com/wjw-gavin/openidea-kit/tree/main/plugins/npm-hover"
+license = "MIT"
+change-notes = "0.1.0: first release. Hover with latest version, range status, installed version and links; scoped registries from .npmrc."
+categories = ["tools"]
+engines.openidea = "^1.21"
+wasm = "dist/plugin.wasm"
+activation = ["on-event:file-opened", "on-event:file-saved", "on-event:editor-focused"]
+
+[capabilities]
+required = ["project.read", "events", "storage", "net:registry.npmjs.org"]
+optional = ["net:setting:privateRegistry"]
+
+[capabilities.reasons]
+"project.read" = "Read package.json, .npmrc and the installed version under node_modules."
+"events" = "Look up versions in the background when a package.json is opened, focused or saved."
+"storage" = "Remember each package's latest version for an hour."
+"net:registry.npmjs.org" = "Ask the public npm registry for the latest version of a dependency."
+"net:setting:privateRegistry" = "Ask the private registry you set in this plugin's settings, for scopes that .npmrc maps to it."
+
+[contributes.settings]
+schema = "settings.schema.json"
+
+[[contributes.providers]]
+kinds = ["hover"]
+languages = ["json"]

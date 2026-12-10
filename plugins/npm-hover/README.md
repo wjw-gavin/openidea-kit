@@ -1,0 +1,74 @@
+# npm Version Hover
+
+Hover a dependency's name or version in `package.json` to see, like VS Code:
+
+- the latest version and the package description;
+- whether your range already allows it, and the size of the update (major / minor / patch);
+- the version installed in `node_modules`;
+- links to the homepage and npm.
+
+Nothing else is drawn in the editor: no end-of-line labels, no warnings. Updating
+stays your call.
+
+```
+vue · latest 3.5.47
+The progressive JavaScript framework for building modern web UI.
+^3.4.29 already allows 3.5.47 (minor update) · installed 3.5.12
+Homepage · npm
+```
+
+## Private registries
+
+Packages are looked up where npm would install them from: scoped registries come
+from the `.npmrc` files between the project root and the `package.json`, for example
+
+```ini
+@acme:registry=https://npm.acme.example/api/npm/repo/
+```
+
+Public packages need nothing more. For a private registry (an internal Artifactory,
+Nexus or Verdaccio, a mirror), the plugin needs your permission to contact its host:
+
+1. Open **Settings › Plugins › npm Version Hover**.
+2. Set **Private registry** to the registry URL from `.npmrc` (or just its host, such as
+   `npm.acme.example`).
+3. Apply, and approve the host in the dialog that follows.
+
+Until then, hovering a package of that registry tells you which host to set. The
+setting holds one host at a time; changing it asks for approval again. A value that
+didn't come through the Settings page (a hand-edited or project settings file) shows
+as pending under the plugin's permissions, with an **Approve** button.
+
+Limits:
+
+- `~/.npmrc` is not read: reading outside the project needs a high-risk permission.
+  Put the registry lines in the project's `.npmrc`.
+- No authentication: registries that need a login to read package metadata are not
+  supported. Registries behind a VPN work while the VPN is up.
+- `${ENV_VAR}` registry URLs are ignored (the plugin can't see your environment).
+
+## How it checks
+
+A hover has 50 ms, so it never waits for the network. Packages are looked up in the
+background when a `package.json` is opened, focused or saved, and when you hover one
+that isn't cached yet (it goes first in the queue: hover again a moment later).
+Answers are kept for an hour.
+
+Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies.
+
+## Permissions
+
+| Permission                    | Why                                                                 |
+| ----------------------------- | ------------------------------------------------------------------- |
+| `project.read`                | Read `package.json`, `.npmrc` and `node_modules/<name>/package.json` |
+| `events`                      | Look up versions when a `package.json` is opened, focused or saved  |
+| `storage`                     | Remember each package's latest version for an hour                  |
+| `net:registry.npmjs.org`      | Ask the public npm registry                                         |
+| `net:setting:privateRegistry` | Optional: ask the private registry you set and approved             |
+
+Only package names are sent to registries.
+
+## Credits
+
+`src/manifest.rs` and `src/semver.rs` are adapted from
+[openidea-npm-versions](https://github.com/FJB-ZA/openidea-npm-versions) (MIT).
