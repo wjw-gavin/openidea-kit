@@ -18,10 +18,31 @@ pub struct Version {
 /// A version whose trailing parts may be missing or wildcards (`1`, `1.2`,
 /// `1.x`, `1.2.*`): zeros stand in for them, and the count says how many
 /// were given. A prerelease needs all three.
+/// A SemVer number: digits, no leading zero.
+fn number(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) && (s == "0" || !s.starts_with('0'))
+}
+
+/// Dot-separated SemVer identifiers: `[0-9A-Za-z-]+`, numbers without a
+/// leading zero when `numbers_strict` (prerelease, not build metadata).
+fn identifiers(s: &str, numbers_strict: bool) -> bool {
+    s.split('.').all(|id| {
+        !id.is_empty()
+            && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            && (!numbers_strict || !id.bytes().all(|b| b.is_ascii_digit()) || number(id))
+    })
+}
+
 fn parse_partial(text: &str) -> Option<(Version, u8)> {
-    let text = text.split('+').next()?;
+    let (text, build) = match text.split_once('+') {
+        Some((text, build)) => (text, Some(build)),
+        None => (text, None),
+    };
+    if build.is_some_and(|b| !identifiers(b, false)) {
+        return None;
+    }
     let (core, pre) = match text.split_once('-') {
-        Some((core, pre)) if !pre.is_empty() => (core, Some(pre.to_string())),
+        Some((core, pre)) if identifiers(pre, true) => (core, Some(pre.to_string())),
         Some(_) => return None,
         None => (text, None),
     };
@@ -33,7 +54,7 @@ fn parse_partial(text: &str) -> Option<(Version, u8)> {
         }
         if matches!(part, "x" | "X" | "*") {
             wildcard = true;
-        } else if !wildcard && !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()) {
+        } else if !wildcard && number(part) {
             numbers.push(part.parse().ok()?);
         } else {
             return None;
@@ -79,15 +100,41 @@ impl Version {
     }
 }
 
+/// SemVer §11.4: dot-separated identifiers left to right, numbers by value
+/// and below words, a longer list above its prefix. Equal only when the
+/// strings are, to agree with `PartialEq`.
+fn compare_prerelease(a: &str, b: &str) -> Ordering {
+    let numeric = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let (mut a, mut b) = (a.split('.'), b.split('.'));
+    loop {
+        let (x, y) = match (a.next(), b.next()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => (x, y),
+        };
+        let order = match (numeric(x), numeric(y)) {
+            // By length first: any size, no overflow.
+            (true, true) => x.len().cmp(&y.len()).then_with(|| x.cmp(y)),
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => x.cmp(y),
+        };
+        if order != Ordering::Equal {
+            return order;
+        }
+    }
+}
+
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
-        (self.major, self.minor, self.patch)
-            .cmp(&(other.major, other.minor, other.patch))
+        self.triple()
+            .cmp(&other.triple())
             .then_with(|| match (&self.pre, &other.pre) {
                 (None, None) => Ordering::Equal,
                 (None, Some(_)) => Ordering::Greater,
                 (Some(_), None) => Ordering::Less,
-                (Some(a), Some(b)) => a.cmp(b),
+                (Some(a), Some(b)) => compare_prerelease(a, b),
             })
     }
 }
@@ -208,8 +255,35 @@ mod tests {
         assert_eq!(v("2.0.0-beta.1+sha").to_string(), "2.0.0-beta.1");
         assert!(v("2.0.0-beta.1") < v("2.0.0"));
         assert!(v("1.10.0") > v("1.9.9"));
+        // The precedence example of SemVer §11.4, in order.
+        let ordered = [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ];
+        for pair in ordered.windows(2) {
+            assert!(v(pair[0]) < v(pair[1]), "{} < {}", pair[0], pair[1]);
+        }
+        assert!(v("1.2.0-beta.10") > v("1.2.0-beta.2"));
+        assert!(v("1.2.0-beta.100000000000000000000") > v("1.2.0-beta.99"));
         assert!(Version::parse("1.x").is_none());
         assert!(Version::parse("1.2.3.4").is_none());
+        for bad in [
+            "01.2.3",
+            "1.2.3-01",
+            "1.2.3-beta..1",
+            "1.2.3-be_ta",
+            "1.2.3-",
+            "1.2.3+",
+        ] {
+            assert!(Version::parse(bad).is_none(), "{bad}");
+        }
+        assert_eq!(v("1.2.3-0.x-1+build.007").to_string(), "1.2.3-0.x-1");
     }
 
     #[test]
@@ -254,6 +328,18 @@ mod tests {
             Status::InRange
         );
         assert_eq!(s("^1.2.0").status(&v("1.3.0-beta.1")), Status::Outdated);
+        assert_eq!(
+            s("^1.2.0-beta.2").status(&v("1.2.0-beta.10")),
+            Status::InRange
+        );
+        assert_eq!(
+            s("1.2.0-beta.2").status(&v("1.2.0-beta.10")),
+            Status::Outdated
+        );
+        assert_eq!(
+            s("^1.2.0-beta.10").status(&v("1.2.0-beta.2")),
+            Status::UpToDate
+        );
     }
 
     #[test]

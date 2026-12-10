@@ -42,6 +42,9 @@ scripts/link.sh npm-version-hover
 - 只读取项目里的 `.npmrc`，不读 `~/.npmrc`（读取项目外的文件需要高风险权限），请把 registry 配置写进项目的 `.npmrc`。
 - 不支持需要登录才能读取包信息的仓库。需要 VPN 的内网仓库，开着 VPN 时可用。
 - 设置项一次只能填一个主机，改了以后需要重新批准。
+- 只通过 HTTPS 访问仓库；`http://` 只支持本机（`localhost`）。
+- Yarn 2 及以上版本把 scope 配置写在 `.yarnrc.yml` 里，插件不读这个文件；npm 和 pnpm 用的是 `.npmrc`。
+- 仓库需要支持 `GET /<包名>/latest` 接口（npmjs 和 Artifactory 都支持）。
 
 #### 常见问题
 
@@ -57,8 +60,11 @@ scripts/link.sh npm-version-hover
 **悬浮时显示 “Looking up the latest version… hover again in a moment”？**
 查一次仓库要几百毫秒，而 IDE 只给悬浮 50 毫秒，并且悬浮框显示后插件无法再更新它。过一两秒再悬浮一次即可。只有在插件启动前就已经打开的文件里，第一次悬浮会遇到这种情况，之后插件会在后台把整个文件的依赖都查好。
 
-**私有包提示 “Couldn't look it up on …”？**
-仓库没有响应。内网仓库请检查 VPN 是否开着。需要登录才能读取包信息的仓库不支持。
+**私有包提示 “Couldn't look it up on … Trying again in a minute”？**
+仓库没有响应。内网仓库请检查 VPN 是否开着。插件会暂停访问这个仓库一分钟，避免一直等超时拖慢其他包的悬浮；一分钟后，下次打开、切换、保存文件或悬浮时会重试。需要登录才能读取包信息的仓库不支持。
+
+**提示 `.npmrc` 用的是 `http://`？**
+插件只通过 HTTPS 访问仓库（本机的 `localhost` 除外）。如果仓库有 `https://` 地址，请改用它。
 
 详见 [npm Version Hover 的说明](./plugins/npm-version-hover/README.md)。
 

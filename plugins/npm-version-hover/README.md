@@ -53,6 +53,10 @@ Limits:
 - No authentication: registries that need a login to read package metadata are not
   supported. Registries behind a VPN work while the VPN is up.
 - `${ENV_VAR}` registry URLs are ignored (the plugin can't see your environment).
+- Registries are asked over HTTPS; plain `http://` only on this machine (`localhost`).
+- Yarn 2+ reads scopes from `.yarnrc.yml`, which the plugin doesn't; npm and pnpm use
+  `.npmrc`.
+- The registry has to answer `GET /<name>/latest`, as npmjs and Artifactory do.
 
 ## How it checks
 
@@ -62,7 +66,14 @@ plugin never waits for the network while you hover. Every dependency of a
 saved, or when you first hover one that isn't cached yet (a file that was already
 open when the plugin started). That hover says "Looking up…": hover again a moment
 later; the hovered package goes first, the rest of the file follows. Answers are
-kept for an hour.
+kept for an hour. When a registry doesn't answer, it is left alone for a minute so
+the rest keep working.
+
+Ranges are read the way npm reads them, partial ones (`1`, `1.2`, `^0`, `1.x`) and
+prereleases included; checked against npm's own `semver`. A range it doesn't model
+(`*`, `^1 || ^2`, `>=1 <2`, `1.0.0 - 2.0.0`) is shown as declared, without a verdict.
+The installed version comes from the nearest `node_modules`, up to the project root,
+where workspaces put it.
 
 Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies.
 
@@ -90,9 +101,14 @@ once it's shown. Hover again a second later. You see it on the first hover in a 
 that was already open when the plugin started; the rest of the file is then looked up
 in the background.
 
-**A private package says "Couldn't look it up on …".**
-The registry didn't answer. For an internal registry, check the VPN. Registries that
-need a login to read package metadata aren't supported.
+**A private package says "Couldn't look it up on … Trying again in a minute".**
+The registry didn't answer. For an internal registry, check the VPN. The plugin leaves
+that registry alone for a minute, then tries again on the next open, focus, save or
+hover. Registries that need a login to read package metadata aren't supported.
+
+**It says `.npmrc` names the registry over plain `http://`.**
+The plugin only asks registries over HTTPS, or on this machine. Use the registry's
+`https://` address if it has one.
 
 ## Permissions
 

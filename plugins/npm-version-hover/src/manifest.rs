@@ -87,7 +87,8 @@ fn tokenize(text: &str) -> Vec<Token> {
                 advance(c, &mut line, &mut col);
                 tokens.push(Token::Punct(c));
             }
-            c if c.is_whitespace() => advance(c, &mut line, &mut col),
+            // A byte order mark is as good as whitespace.
+            c if c.is_whitespace() || c == '\u{feff}' => advance(c, &mut line, &mut col),
             _ => {
                 advance(c, &mut line, &mut col);
                 while let Some(&n) = chars.peek() {
@@ -224,5 +225,12 @@ mod tests {
         let names: Vec<_> = dependencies(text).into_iter().map(|d| d.name).collect();
         assert_eq!(names, ["b", "d"]);
         assert!(dependencies("not json").is_empty());
+        let bom = dependencies("\u{feff}{\"dependencies\": {\"a\": \"1.0.0\"}}");
+        assert_eq!(bom.len(), 1);
+        assert_eq!(
+            bom[0].name_range,
+            r(0, 20, 0, 21),
+            "the mark is one UTF-16 unit"
+        );
     }
 }

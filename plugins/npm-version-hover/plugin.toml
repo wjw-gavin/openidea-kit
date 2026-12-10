@@ -1,11 +1,11 @@
 id = "wjw-gavin.npm-version-hover"
 name = "npm Version Hover"
-version = "0.1.1"
+version = "0.1.2"
 description = "See a dependency's latest version when you hover it in package.json, the way VS Code does: no labels or warnings on every line, nothing until you hover. Private registries from the project's .npmrc work too."
 authors = ["Gavin"]
 homepage = "https://github.com/wjw-gavin/openidea-kit/tree/main/plugins/npm-version-hover"
 license = "MIT"
-change-notes = "0.1.1: partial ranges (1, 1.2, ~1, ^0, 1.x) are classified the way npm reads them. 0.1.0: first release. Hover with latest version, range status, installed version and links; scoped registries from .npmrc."
+change-notes = "0.1.2: prereleases compare per SemVer (beta.10 is after beta.2), and versions and ranges parse as strictly as npm; checked against npm's semver. A registry that doesn't answer is left alone for a minute instead of holding up hovers. Installed versions are found where workspaces hoist them. Plain-http registries are explained. Scoped names are requested the way the npm CLI does; old capitalised names work. 0.1.1: partial ranges (1, 1.2, ~1, ^0, 1.x) are classified the way npm reads them. 0.1.0: first release. Hover with latest version, range status, installed version and links; scoped registries from .npmrc."
 categories = ["tools"]
 engines.openidea = "^1.21"
 wasm = "dist/plugin.wasm"
