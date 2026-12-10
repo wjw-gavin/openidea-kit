@@ -7,9 +7,9 @@ to sandboxed WebAssembly components — managed as a Cargo workspace monorepo.
 
 ## Plugins
 
-| Plugin                                           | Description                                                                                                |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| [npm Version Hover](./plugins/npm-version-hover) | Hover a dependency in `package.json` for its latest version, like VS Code; private registries via `.npmrc` |
+| Plugin | Description |
+| --- | --- |
+| [npm&nbsp;Version&nbsp;Hover](./plugins/npm-version-hover) | Hover a dependency in `package.json` to see its latest version, like VS Code |
 
 ## Install
 

@@ -6,9 +6,9 @@
 
 ## 插件
 
-| 插件                                             | 说明                                                                                      |
-| ------------------------------------------------ | ----------------------------------------------------------------------------------------- |
-| [npm Version Hover](./plugins/npm-version-hover) | 在 `package.json` 里悬浮依赖即可查看最新版本，效果同 VS Code；通过 `.npmrc` 支持私有仓库 |
+| 插件 | 说明 |
+| --- | --- |
+| [npm&nbsp;Version&nbsp;Hover](./plugins/npm-version-hover) | 悬浮 `package.json` 中的依赖查看最新版本，效果同 VS Code，支持私有仓库 |
 
 ## 安装
 
