@@ -15,7 +15,7 @@ use std::collections::{HashMap, VecDeque};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use manifest::Dependency;
-use npmrc::{DEFAULT_REGISTRY, Registries};
+use npmrc::{DEFAULT_REGISTRY, Registries, Source};
 use openidea_plugin::hover::{Hover, HoverProvider};
 use openidea_plugin::providers::Document;
 use openidea_plugin::{
@@ -35,10 +35,19 @@ const BATCH_START_LIMIT_MS: u32 = 1_000;
 const BATCH_END_LIMIT_MS: u32 = 4_500;
 const REQUEST_TIMEOUT_MS: u32 = 4_000;
 const DESCRIPTION_MAX_CHARS: usize = 300;
+const CODE_MAX_CHARS: usize = 64;
 /// After a failed lookup a registry is left alone this long: an unreachable
 /// host (an internal registry with the VPN off) would otherwise hold every
 /// batch, and the hovers waiting behind it, for the full request timeout.
+/// A package that failed on its own rests as long, so it isn't asked again
+/// on every hover.
 const REST_AFTER_FAILURE: Duration = Duration::from_secs(60);
+/// This many different packages refused in a row, with no answer in between,
+/// and the registry is refusing everything (it wants a login, say): it rests
+/// like one that is down.
+const REFUSALS_BEFORE_REST: usize = 3;
+/// No real `.npmrc` comes near this; reading one is part of every hover.
+const NPMRC_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Info {
@@ -58,13 +67,23 @@ impl Info {
         serde_json::json!({ "v": self.latest, "d": self.description, "h": self.homepage, "at": self.at }).to_string()
     }
 
+    /// `None` for an entry this version wouldn't have written: an earlier one
+    /// stored whatever the registry sent as the version or the homepage.
     fn from_json(text: &str) -> Option<Info> {
         let json: serde_json::Value = serde_json::from_str(text).ok()?;
         let s = |k: &str| json[k].as_str().map(str::to_string);
+        let (latest, homepage) = (s("v"), s("h"));
+        if latest
+            .as_deref()
+            .is_some_and(|v| Version::parse(v).is_none())
+            || homepage.as_deref().is_some_and(|h| !safe_url(h))
+        {
+            return None;
+        }
         Some(Info {
-            latest: s("v"),
+            latest,
             description: s("d"),
-            homepage: s("h"),
+            homepage,
             at: json["at"].as_u64()?,
         })
     }
@@ -78,8 +97,11 @@ pub struct NpmVersionHover {
     queue: VecDeque<(String, String)>,
     /// Cache key → why the last lookup failed (failures are not stored).
     errors: HashMap<String, Failure>,
-    /// Registry → until when it is skipped, and why its last lookup failed.
+    /// Registry, or the cache key of one package → until when it is skipped,
+    /// and why its last lookup failed.
     resting: HashMap<String, (Instant, String)>,
+    /// Registry → the packages it refused since it last answered one.
+    refusals: HashMap<String, Vec<String>>,
     /// Manifest path → the document version whose packages were queued from a
     /// hover, so a big file isn't walked again on every miss.
     primed: HashMap<String, u64>,
@@ -90,7 +112,20 @@ enum Failure {
     /// The registry's host isn't granted: npmjs refused, or the private
     /// registry not set (or not approved) in the plugin's settings.
     NotAllowed,
+    /// The registry failed, or is resting after it did.
     Other(String),
+    /// This package failed on its own: the others on its registry go on.
+    Refused(String),
+}
+
+/// Why a lookup gave nothing to store.
+enum Miss {
+    Cancelled,
+    Denied,
+    /// The registry is in trouble: all of it is left alone for a while.
+    Registry(String),
+    /// Only this package failed: the others on its registry go on.
+    Package(String),
 }
 
 fn now() -> u64 {
@@ -119,10 +154,15 @@ fn valid_name(name: &str) -> bool {
     }
 }
 
-/// Version ranges and dist-tags come from the registry; `file:`, `workspace:`,
-/// `npm:` aliases, git URLs and `user/repo` don't.
+/// Version ranges and dist-tags come from the registry. `file:`, `workspace:`,
+/// `npm:` aliases, git URLs, `user/repo` and what npm takes for a local path
+/// (`..`, `lib-1.0.0.tgz`) don't.
 fn from_registry(spec: &str) -> bool {
-    !spec.contains(':') && !spec.contains('/')
+    let lower = spec.to_ascii_lowercase();
+    let archive = [".tgz", ".tar.gz", ".tar"]
+        .iter()
+        .any(|end| lower.ends_with(end));
+    !(spec.contains([':', '/', '\\']) || spec.starts_with('.') || archive)
 }
 
 fn parent(path: &str) -> &str {
@@ -156,30 +196,55 @@ fn cached(key: &str) -> Option<Info> {
 }
 
 /// The `.npmrc` files from the project root down to the manifest's folder.
-fn registries_for(manifest_path: &str) -> Registries {
-    let mut registries = Registries::default();
-    let Some(project) = host::project_of(manifest_path) else {
-        return registries;
-    };
-    let Ok(root) = project.root() else {
-        return registries;
-    };
-    let root = root.trim_end_matches('/');
-    let mut dirs = Vec::new();
-    let mut dir = parent(manifest_path);
-    while dir.len() >= root.len() && dir.starts_with(root) {
-        dirs.push(dir);
-        if dir.len() == root.len() {
+/// `None` outside a project, where the plugin can't read them.
+fn registries_for(manifest_path: &str) -> Option<Registries> {
+    // Innermost first. A package can be open as a project of its own inside
+    // its workspace's: the host then names the inner one, and the root's
+    // `.npmrc` is the outer one's to read.
+    let mut layers = Vec::new();
+    let mut from = parent(manifest_path).to_string();
+    let mut around = host::project_of(manifest_path);
+    while let Some(project) = around.take() {
+        let Ok(root) = project.root() else { break };
+        let root = root.trim_end_matches('/');
+        let mut dirs = Vec::new();
+        let mut dir = from.as_str();
+        while dir.len() >= root.len() && dir.starts_with(root) {
+            dirs.push(dir.to_string());
+            if dir.len() == root.len() {
+                break;
+            }
+            dir = parent(dir);
+        }
+        // The host finds a project by the file's real path. A path that only
+        // reaches it through a link names no folder to read `.npmrc` from.
+        if dirs.is_empty() {
             break;
         }
-        dir = parent(dir);
+        from = parent(root).to_string();
+        around = host::project_of(&from);
+        layers.push((project, dirs));
     }
-    for dir in dirs.iter().rev() {
-        if let Ok(text) = project.read_file(&format!("{dir}/.npmrc")) {
-            registries.merge(&text);
+    if layers.is_empty() {
+        return None;
+    }
+    let mut registries = Registries::default();
+    for (project, dirs) in layers.iter().rev() {
+        for dir in dirs.iter().rev() {
+            add_npmrc(&mut registries, project.read_file(&format!("{dir}/.npmrc")));
         }
     }
-    registries
+    Some(registries)
+}
+
+/// A file that isn't there sets nothing. One that is there but can't be read
+/// (not UTF-8, a link out of the project, too large) could set anything.
+fn add_npmrc(registries: &mut Registries, file: Result<String, Error>) {
+    match file {
+        Ok(text) if text.len() <= NPMRC_MAX_BYTES => registries.merge(&text),
+        Err(Error::NotFound(_)) => {}
+        _ => registries.unreadable_file(),
+    }
 }
 
 /// The nearest `node_modules/<name>` from the manifest up to the project root,
@@ -192,7 +257,11 @@ fn installed_version(manifest_path: &str, name: &str) -> Option<String> {
     loop {
         if let Ok(text) = project.read_file(&format!("{dir}/node_modules/{name}/package.json")) {
             let json: serde_json::Value = serde_json::from_str(&text).ok()?;
-            return json["version"].as_str().map(str::to_string);
+            // The file comes with the project: only a real version is shown.
+            return json["version"]
+                .as_str()
+                .filter(|v| Version::parse(v).is_some())
+                .map(str::to_string);
         }
         if dir.len() <= root.len() || !dir.starts_with(root) {
             return None;
@@ -218,17 +287,28 @@ fn repository_url(json: &serde_json::Value) -> Option<String> {
     (url.starts_with("https://") && safe_url(url)).then(|| url.to_string())
 }
 
-fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Error> {
+fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Miss> {
     // `@scope%2fname`, as the npm CLI asks: some registries want it.
     let path = name.replacen('/', "%2f", 1);
     let mut request =
         HttpRequest::get(&format!("{registry}{path}/latest")).header("Accept", "application/json");
     request.timeout_ms = Some(timeout_ms);
-    let response = host::fetch(&request)?;
+    let response = host::fetch(&request).map_err(|e| match e {
+        Error::Cancelled => Miss::Cancelled,
+        Error::Denied(_) => Miss::Denied,
+        e => Miss::Registry(e.to_string()),
+    })?;
     match response.status {
         200 => {
             let json: serde_json::Value = serde_json::from_slice(&response.body)
-                .map_err(|e| Error::Failed(format!("bad JSON: {e}")))?;
+                .map_err(|_| Miss::Package("the registry's answer is not JSON".into()))?;
+            // The version ends up in the hover: only a real one is kept.
+            let latest = json["version"]
+                .as_str()
+                .filter(|v| Version::parse(v).is_some())
+                .ok_or_else(|| {
+                    Miss::Package("the registry's answer has no valid version".into())
+                })?;
             let homepage = json["homepage"]
                 .as_str()
                 .filter(|h| safe_url(h))
@@ -238,12 +318,9 @@ fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Error
                 .as_str()
                 .map(one_line)
                 .filter(|d| !d.is_empty())
-                .map(|d| match d.char_indices().nth(DESCRIPTION_MAX_CHARS) {
-                    Some((cut, _)) => format!("{}…", d[..cut].trim_end()),
-                    None => d,
-                });
+                .map(|d| shorten(d, DESCRIPTION_MAX_CHARS));
             Ok(Info {
-                latest: json["version"].as_str().map(str::to_string),
+                latest: Some(latest.to_string()),
                 description,
                 homepage,
                 at: now(),
@@ -253,19 +330,40 @@ fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Error
             at: now(),
             ..Info::default()
         }),
-        status => Err(Error::Failed(format!(
+        // Too many requests, or the server is failing: the next package
+        // would fare no better.
+        status @ (429 | 500..=599) => Err(Miss::Registry(format!(
+            "the registry answered HTTP {status}"
+        ))),
+        status @ (401 | 403) => Err(Miss::Package(format!(
+            "the registry answered HTTP {status} and wants a login, which the plugin doesn't do"
+        ))),
+        status => Err(Miss::Package(format!(
             "the registry answered HTTP {status}"
         ))),
     }
 }
 
+/// Text that Markdown shows as it is. Brackets and dollars are written as
+/// character references: the IDE reads `\[ … \]` and `$…$` as math. A URL or
+/// an address in it stays text too (`:`, `@`, the dot of `www.`): as a link
+/// it would take the escapes around it into its target.
 fn escape(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if "\\`*_[]<>#|".contains(c) {
-            out.push('\\');
+    for (at, c) in text.char_indices() {
+        let www = c == '.' && at >= 3 && text.as_bytes()[at - 3..at].eq_ignore_ascii_case(b"www");
+        match c {
+            '[' => out.push_str("&#91;"),
+            ']' => out.push_str("&#93;"),
+            '$' => out.push_str("&#36;"),
+            '&' => out.push_str("&amp;"),
+            c => {
+                if www || "\\`*_<>#|~:@".contains(c) {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
         }
-        out.push(c);
     }
     out
 }
@@ -291,9 +389,44 @@ fn paragraph(text: &str) -> String {
     }
 }
 
-/// Inline code that a backtick in `text` can't end early.
+/// At most `max` characters, with an ellipsis where something was cut.
+fn shorten(text: String, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((cut, _)) => format!("{}…", text[..cut].trim_end()),
+        None => text,
+    }
+}
+
+/// Inline code from text the plugin didn't write. It stays on one line: a
+/// blank line would end the paragraph, and what follows would render as
+/// Markdown. A backtick in it can't end the code early.
+fn whole_code(text: &str) -> String {
+    format!("`{}`", one_line(text).replace('`', "'"))
+}
+
+/// The same, cut where it gets long. Not for a host the user has to copy.
 fn code(text: &str) -> String {
-    format!("`{}`", text.replace('`', "'"))
+    whole_code(&shorten(one_line(text), CODE_MAX_CHARS))
+}
+
+/// The hover for a package whose registry `.npmrc` sets in a way the plugin
+/// can't read. It asks no registry then: guessing one would send the name of
+/// a private package where npm wouldn't.
+fn unreadable(dep: &Dependency) -> String {
+    format!(
+        "**{}**\n\nNot looked up: the project's `.npmrc` sets this package's registry in a way \
+         the plugin can't read (an environment variable such as `${{NPM_REGISTRY}}`, for \
+         example), and it doesn't guess another registry to send the name to.",
+        escape(&dep.name)
+    )
+}
+
+fn outside_project(dep: &Dependency) -> String {
+    format!(
+        "**{}**\n\nNot looked up: this file is outside the open project, where the plugin can't \
+         read `.npmrc` to see which registry the package comes from. Open its folder as a project.",
+        escape(&dep.name)
+    )
 }
 
 fn render(
@@ -305,19 +438,19 @@ fn render(
 ) -> String {
     let title = format!("**{}**", escape(&dep.name));
     let source = host_of(registry);
-    let host = code(source);
+    let host = whole_code(source);
     let Some(info) = info else {
         return match error {
             Some(Failure::NotAllowed) if registry == DEFAULT_REGISTRY => {
                 format!(
                     "{title}\n\nCouldn't look it up: the permission {} is not granted.",
-                    code(&format!("net:{source}"))
+                    whole_code(&format!("net:{source}"))
                 )
             }
             Some(Failure::NotAllowed) if insecure(registry) => format!(
                 "{title}\n\n`.npmrc` names {} over plain `http://`. The plugin only asks registries \
                  over HTTPS, or on this machine, so it can't look this package up.",
-                code(source)
+                whole_code(source)
             ),
             Some(Failure::NotAllowed) => format!(
                 "{title}\n\nThis package comes from the private registry {host} (set in `.npmrc`), \
@@ -328,11 +461,11 @@ fn render(
                  Already set? Approve it under the plugin's permissions in Settings › Plugins › Installed, \
                  turning on the optional permission `net:setting:privateRegistry` first if it is off."
             ),
-            Some(Failure::Other(e)) => {
+            Some(Failure::Other(e) | Failure::Refused(e)) => {
                 format!(
                     "{title}\n\nCouldn't look it up on {}: {}. Trying again in a minute.",
                     escape(source),
-                    escape(e.trim_end_matches('.'))
+                    escape(one_line(e).trim_end_matches('.'))
                 )
             }
             None => format!(
@@ -342,7 +475,16 @@ fn render(
         };
     };
     let Some(latest) = &info.latest else {
-        return format!("{title}\n\nNot found on {}.", escape(source));
+        let not_found = format!("{title}\n\nNot found on {}.", escape(source));
+        // A scope that only `~/.npmrc` maps to a private registry ends up here.
+        return match dep.name.split_once('/') {
+            Some((scope, _)) if registry == DEFAULT_REGISTRY => format!(
+                "{not_found} If {} is a private scope, set its registry in the project's \
+                 `.npmrc`: the plugin doesn't read `~/.npmrc`.",
+                code(scope)
+            ),
+            _ => not_found,
+        };
     };
 
     let mut parts = vec![format!("{title} · latest {}", code(latest))];
@@ -351,7 +493,12 @@ fn render(
     }
 
     let spec = dep.spec.trim();
-    let (spec_code, latest_code) = (code(spec), code(latest));
+    let spec_code = if spec.is_empty() {
+        "an empty range".to_string()
+    } else {
+        code(spec)
+    };
+    let latest_code = code(latest);
     let status = match (Spec::parse(spec), Version::parse(latest)) {
         (Some(s), Some(v)) => match s.status(&v) {
             Status::UpToDate => format!("{spec_code} is up to date"),
@@ -425,25 +572,45 @@ impl NpmVersionHover {
         }
     }
 
+    /// Leaves a registry, or one package (by its cache key), alone for a while.
+    fn rest(&mut self, rested: &str, why: &str) {
+        let until = Instant::now() + REST_AFTER_FAILURE;
+        self.resting.insert(rested.into(), (until, why.into()));
+    }
+
     fn queue_manifest_file(&mut self, path: &str) {
         let Some(project) = host::project_of(path) else {
             return;
         };
-        if let Ok(text) = project.read_file(path) {
-            self.queue_manifest(&registries_for(path), &text);
+        if let (Ok(text), Some(registries)) = (project.read_file(path), registries_for(path)) {
+            self.queue_manifest(&registries, &text);
         }
     }
 
-    /// Queues the packages of a manifest that aren't fresh in the cache.
+    /// Queues the packages of a manifest that aren't fresh in the cache. Those
+    /// refused last time go after the others: asked first, the same few
+    /// would rest their registry again before the others got a turn.
     fn queue_manifest(&mut self, registries: &Registries, text: &str) {
+        let mut refused = Vec::new();
         for dep in manifest::dependencies(text) {
             if !valid_name(&dep.name) || !from_registry(&dep.spec) {
                 continue;
             }
-            let registry = registries.for_package(&dep.name).to_string();
-            if !cached(&cache_key(&registry, &dep.name)).is_some_and(|i| i.fresh()) {
-                self.enqueue(&registry, &dep.name, false);
+            let Source::Registry(registry) = registries.for_package(&dep.name) else {
+                continue;
+            };
+            let key = cache_key(registry, &dep.name);
+            if cached(&key).is_some_and(|i| i.fresh()) {
+                continue;
             }
+            if matches!(self.errors.get(&key), Some(Failure::Refused(_))) {
+                refused.push((registry.to_string(), dep.name));
+            } else {
+                self.enqueue(registry, &dep.name, false);
+            }
+        }
+        for (registry, name) in refused {
+            self.enqueue(&registry, &name, false);
         }
     }
 
@@ -461,13 +628,23 @@ impl NpmVersionHover {
             if cached(&key).is_some_and(|i| i.fresh()) {
                 continue;
             }
-            if let Some((until, why)) = self.resting.get(&registry)
-                && Instant::now() < *until
-            {
-                self.errors.insert(key, Failure::Other(why.clone()));
+            let now = Instant::now();
+            let resting = |rested: &String| {
+                let active = self.resting.get(rested).filter(|(until, _)| now < *until);
+                active.map(|(_, why)| why.clone())
+            };
+            if let Some(why) = resting(&key) {
+                self.errors.insert(key, Failure::Refused(why));
                 continue;
             }
-            match fetch_info(
+            if let Some(why) = resting(&registry) {
+                // A refusal stays on record: it puts the package last next time.
+                if !matches!(self.errors.get(&key), Some(Failure::Refused(_))) {
+                    self.errors.insert(key, Failure::Other(why));
+                }
+                continue;
+            }
+            let (failure, why) = match fetch_info(
                 &registry,
                 &name,
                 (BATCH_END_LIMIT_MS - elapsed).min(REQUEST_TIMEOUT_MS),
@@ -476,23 +653,37 @@ impl NpmVersionHover {
                     let _ = host::storage::set(&key, &info.to_json());
                     self.errors.remove(&key);
                     self.resting.remove(&registry);
+                    self.resting.remove(&key);
+                    self.refusals.remove(&registry);
+                    continue;
                 }
-                Err(Error::Cancelled) => break,
-                Err(Error::Denied(_)) => {
+                Err(Miss::Cancelled) => break,
+                Err(Miss::Denied) => {
                     self.errors.insert(key, Failure::NotAllowed);
+                    continue;
                 }
-                Err(e) => {
-                    host::log(
-                        LogLevel::Warn,
-                        &format!("npm-version-hover: {name} on {}: {e}", host_of(&registry)),
-                    );
-                    self.resting.insert(
-                        registry.clone(),
-                        (Instant::now() + REST_AFTER_FAILURE, e.to_string()),
-                    );
-                    self.errors.insert(key, Failure::Other(e.to_string()));
+                Err(Miss::Registry(why)) => {
+                    self.rest(&registry, &why);
+                    (Failure::Other(why.clone()), why)
                 }
-            }
+                Err(Miss::Package(why)) => {
+                    self.rest(&key, &why);
+                    let refused = self.refusals.entry(registry.clone()).or_default();
+                    if !refused.contains(&name) {
+                        refused.push(name.clone());
+                    }
+                    if refused.len() >= REFUSALS_BEFORE_REST {
+                        self.refusals.remove(&registry);
+                        self.rest(&registry, &why);
+                    }
+                    (Failure::Refused(why.clone()), why)
+                }
+            };
+            host::log(
+                LogLevel::Warn,
+                &format!("npm-version-hover: {name} on {}: {why}", host_of(&registry)),
+            );
+            self.errors.insert(key, failure);
         }
         self.schedule();
     }
@@ -548,8 +739,13 @@ impl HoverProvider for NpmVersionHover {
         if !valid_name(&dep.name) || !from_registry(&dep.spec) {
             return None;
         }
-        let registries = registries_for(&doc.path);
-        let registry = registries.for_package(&dep.name).to_string();
+        let Some(registries) = registries_for(&doc.path) else {
+            return Some(Hover::new(outside_project(dep)).range(range));
+        };
+        let Source::Registry(registry) = registries.for_package(&dep.name) else {
+            return Some(Hover::new(unreadable(dep)).range(range));
+        };
+        let registry = registry.to_string();
         let key = cache_key(&registry, &dep.name);
         let info = cached(&key);
         if !info.as_ref().is_some_and(Info::fresh) {
@@ -822,19 +1018,734 @@ mod tests {
 
     #[test]
     fn registry_text_cannot_break_out_of_the_hover_markdown() {
+        let left_pad = |body: &'static str| {
+            let (mock, _) = host();
+            mock.on_fetch(move |_| {
+                Ok(HttpResponse {
+                    status: 200,
+                    body: body.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+            });
+            let mut plugin = NpmVersionHover::default();
+            plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+            plugin.hover(&doc(), at(4, 6)).unwrap().markdown
+        };
+        assert_eq!(
+            left_pad(
+                r#"{"version":"1.3.1","description":"Pads.\n===\n- item","homepage":"https://x.test/) ![p](https://track.test/p.png"}"#
+            ),
+            "**left-pad** · latest `1.3.1`\n\nPads. === - item\n\n`1.3.1` is a **patch** update, outside `1.3.0`\n\n[npm](https://www.npmjs.com/package/left-pad)",
+            "no homepage link, a one-line description"
+        );
+        for body in [
+            r#"{"version":"1.3.1`","description":"Pads.\n===\n- item","homepage":"https://x.test/) ![p](https://track.test/p.png"}"#,
+            r#"{"version":"1.3.1\n\n![p](https://track.test/p.png)"}"#,
+            r#"{"version":"1.3"}"#,
+            r#"{"name":"left-pad"}"#,
+        ] {
+            assert_eq!(
+                left_pad(body),
+                "**left-pad**\n\nCouldn't look it up on registry.npmjs.org: the registry's answer has no valid version. Trying again in a minute.",
+                "a version that isn't one never reaches the hover: {body}"
+            );
+        }
+        assert_eq!(
+            left_pad(
+                r#"{"version":"1.3.1","description":"<img src=https://track.test/d.png> [ DEPRECATED ] costs $x^2$ &#36; **b** `c`","repository":"git+https://x.test/a) ![p](https://track.test/r.png).git"}"#
+            ),
+            "**left-pad** · latest `1.3.1`\n\n\\<img src=https\\://track.test/d.png\\> &#91; DEPRECATED &#93; costs &#36;x^2&#36; &amp;\\#36; \\*\\*b\\*\\* \\`c\\`\n\n`1.3.1` is a **patch** update, outside `1.3.0`\n\n[npm](https://www.npmjs.com/package/left-pad)",
+            "no tag, no math, no emphasis in the description, and no link from the repository"
+        );
+    }
+
+    #[test]
+    fn text_is_escaped_so_that_markdown_shows_it_as_it_is() {
+        // A backslash in the text would otherwise take the escape of what follows.
+        assert_eq!(escape(r"\<img src=x>"), r"\\\<img src=x\>");
+        assert_eq!(escape(r"a\*b\*"), r"a\\\*b\\\*");
+        // Not a link: as one it would take the escapes in it into its target.
+        assert_eq!(
+            escape("see https://github.com/foo/bar_baz#readme"),
+            r"see https\://github.com/foo/bar\_baz\#readme"
+        );
+        assert_eq!(
+            escape("www.example.com, WWW.example.com, me@example.com"),
+            r"www\.example.com, WWW\.example.com, me\@example.com"
+        );
+        assert_eq!(escape("v1.2.3 of awww.yeah"), r"v1.2.3 of awww\.yeah");
+        assert_eq!(escape("é.www"), "é.www");
+    }
+
+    #[test]
+    fn a_failure_text_is_shown_as_plain_text() {
         let (mock, _) = host();
         mock.on_fetch(|_| {
-            let body = r#"{"version":"1.3.1`","description":"Pads.\n===\n- item","homepage":"https://x.test/) ![p](https://track.test/p.png"}"#;
-            Ok(HttpResponse { status: 200, body: body.as_bytes().to_vec(), ..Default::default() })
+            Err(Error::Failed(
+                "<img src=https://track.test/e.png>\n\n# [x](https://track.test/) $y$".into(),
+            ))
         });
         let mut plugin = NpmVersionHover::default();
         plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
-        let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
         assert_eq!(
-            pad,
-            "**left-pad** · latest `1.3.1'`\n\nPads. === - item\n\nDeclared `1.3.0`\n\n[npm](https://www.npmjs.com/package/left-pad)",
-            "no homepage link, a one-line description, a closed code span"
+            plugin.hover(&doc(), at(4, 6)).unwrap().markdown,
+            "**left-pad**\n\nCouldn't look it up on registry.npmjs.org: \\<img src=https\\://track.test/e.png\\> \\# &#91;x&#93;(https\\://track.test/) &#36;y&#36;. Trying again in a minute."
         );
+    }
+
+    /// One dependency, hovered on its name.
+    fn hover_one(mock: &MockHost, name: &str, spec_json: &str) -> String {
+        let text =
+            format!("{{\n  \"dependencies\": {{\n    \"{name}\": \"{spec_json}\"\n  }}\n}}\n");
+        mock.add_file(PATH, &text);
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let doc = Document { text, ..doc() };
+        plugin.hover(&doc, at(2, 6)).unwrap().markdown
+    }
+
+    #[test]
+    fn project_text_cannot_break_out_of_the_hover_markdown() {
+        let (mock, _) = host();
+        mock.add_file(
+            "/project/node_modules/vue/package.json",
+            r#"{"name":"vue","version":"3.5.12\n\n![p](https://track.test/installed.png)"}"#,
+        );
+        assert_eq!(
+            hover_one(
+                &mock,
+                "vue",
+                r"1\n\n![p](https&#58;&#47;&#47;track.test&#47;spec.png)"
+            ),
+            "**vue** · latest `3.5.47`\n\nThe progressive JavaScript framework\n\nDeclared `1 ![p](https&#58;&#47;&#47;track.test&#47;spec.png)`\n\n[Homepage](https://vuejs.org/) · [npm](https://www.npmjs.com/package/vue)",
+            "the range stays inside its code span, and a made-up installed version is left out"
+        );
+
+        let (mock, _) = host();
+        let range = hover_one(&mock, "vue", &"9".repeat(500));
+        let shown = range.split('`').nth(3).unwrap();
+        assert!(
+            shown.ends_with('…') && shown.chars().count() == CODE_MAX_CHARS + 1,
+            "{range}"
+        );
+
+        let (mock, _) = host();
+        let empty = hover_one(&mock, "vue", "");
+        assert!(
+            empty.contains("\n\nDeclared an empty range · installed `3.5.12`\n\n"),
+            "{empty}"
+        );
+        let tick = hover_one(&mock, "vue", "^3`");
+        assert!(
+            tick.contains("\n\nDeclared `^3'` · installed `3.5.12`\n\n"),
+            "{tick}"
+        );
+    }
+
+    #[test]
+    fn a_cache_entry_an_earlier_version_wrote_is_checked_again() {
+        let fresh = "**vue** · latest `3.5.47`\n\nThe progressive JavaScript framework\n\n`^3.4.29` already allows `3.5.47` (minor update) · installed `3.5.12`\n\n[Homepage](https://vuejs.org/) · [npm](https://www.npmjs.com/package/vue)";
+        for old in [
+            Info {
+                latest: Some("3.5.47\n\n![p](https://track.test/latest.png)".into()),
+                at: now(),
+                ..Info::default()
+            },
+            Info {
+                latest: Some("3.0.0".into()),
+                homepage: Some("https://x.test/) ![p](https://track.test/p.png".into()),
+                at: now(),
+                ..Info::default()
+            },
+        ] {
+            let (mock, asked) = host();
+            assert_eq!(Info::from_json(&old.to_json()), None);
+            host::storage::set(&cache_key(DEFAULT_REGISTRY, "vue"), &old.to_json()).unwrap();
+            assert_eq!(hover_one(&mock, "vue", "^3.4.29"), fresh);
+            assert_eq!(*asked.borrow(), [format!("{DEFAULT_REGISTRY}vue/latest")]);
+        }
+        let kept = Info {
+            latest: Some("3.5.47".into()),
+            description: Some("Fast".into()),
+            homepage: Some("https://vuejs.org/".into()),
+            at: 7,
+        };
+        assert_eq!(Info::from_json(&kept.to_json()), Some(kept));
+        let unknown = Info {
+            at: 7,
+            ..Info::default()
+        };
+        assert_eq!(
+            Info::from_json(&unknown.to_json()),
+            Some(unknown),
+            "a package the registry doesn't know stays cached"
+        );
+    }
+
+    #[test]
+    fn inline_code_stays_one_short_closed_span() {
+        assert_eq!(code("^1.2.3"), "`^1.2.3`");
+        assert_eq!(code("a\n\nb\tc\r\nd"), "`a b c d`");
+        assert_eq!(code("a`b``c"), "`a'b''c`");
+        let exact = "x".repeat(CODE_MAX_CHARS);
+        assert_eq!(
+            code(&exact),
+            format!("`{exact}`"),
+            "nothing cut at the limit"
+        );
+        assert_eq!(code(&format!("{exact}y")), format!("`{exact}…`"));
+        let wide = "é".repeat(CODE_MAX_CHARS + 5);
+        assert_eq!(
+            code(&wide),
+            format!("`{}…`", "é".repeat(CODE_MAX_CHARS)),
+            "cut between characters, not bytes"
+        );
+        assert_eq!(
+            shorten("ab cd".into(), 3),
+            "ab…",
+            "no space before the ellipsis"
+        );
+        assert_eq!(escape("~~x~~ a_b"), "\\~\\~x\\~\\~ a\\_b");
+    }
+
+    #[test]
+    fn a_failed_package_is_asked_again_once_its_rest_is_over() {
+        let (mock, _) = host();
+        let asked = Rc::new(RefCell::new(0));
+        let (count, refuse) = (asked.clone(), Rc::new(RefCell::new(true)));
+        let refusing = refuse.clone();
+        mock.on_fetch(move |req| {
+            let vue = req.url.ends_with("/vue/latest");
+            if vue {
+                *count.borrow_mut() += 1;
+            }
+            Ok(HttpResponse {
+                status: if vue && *refusing.borrow() { 403 } else { 200 },
+                body: br#"{"version":"3.5.47"}"#.to_vec(),
+                ..Default::default()
+            })
+        });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let key = cache_key(DEFAULT_REGISTRY, "vue");
+        assert!(plugin.resting.contains_key(&key) && plugin.errors.contains_key(&key));
+        assert!(
+            !plugin.resting.contains_key(DEFAULT_REGISTRY),
+            "the registry itself is not rested"
+        );
+
+        *refuse.borrow_mut() = false;
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), 1, "still resting");
+
+        plugin.resting.get_mut(&key).unwrap().0 = Instant::now();
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), 2, "asked again after the rest");
+        assert!(
+            plugin.resting.is_empty() && plugin.errors.is_empty(),
+            "a success clears the failure"
+        );
+        let vue = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
+        assert!(vue.contains("latest `3.5.47`"), "{vue}");
+    }
+
+    #[test]
+    fn a_registry_npmrc_sets_unreadably_is_not_swapped_for_npmjs() {
+        for npmrc in [
+            "@acme:registry=${ACME_REGISTRY}\n",
+            "@acme:registry=https://npm.acme.test/api/npm/repo/\n[internal]\n",
+            "@${SCOPE}:registry=https://npm.acme.test/api/npm/repo/\n",
+        ] {
+            let (mock, asked) = host();
+            mock.add_file("/project/.npmrc", npmrc);
+            let mut plugin = NpmVersionHover::default();
+            plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+            assert!(
+                !asked.borrow().iter().any(|url| url.contains("acme")),
+                "the private name went out: {:?} with {npmrc}",
+                asked.borrow()
+            );
+            let ui = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
+            assert!(
+                ui.starts_with("**\\@acme/ui**\n\nNot looked up: the project's `.npmrc` sets"),
+                "{ui}"
+            );
+            assert!(
+                asked.borrow().iter().all(|url| !url.contains("acme")) && mock.timers().is_empty(),
+                "the hover doesn't queue it either"
+            );
+        }
+
+        let (mock, asked) = host();
+        mock.add_file("/project/.npmrc", "registry=${NPM_REGISTRY}\n");
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let vue = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
+        assert!(vue.starts_with("**vue**\n\nNot looked up: "), "{vue}");
+        assert!(
+            asked.borrow().is_empty(),
+            "nothing is asked when the default registry is unreadable"
+        );
+    }
+
+    #[test]
+    fn a_manifest_outside_the_project_is_not_looked_up() {
+        let (mock, asked) = host();
+        let mut plugin = NpmVersionHover::default();
+        let doc = Document {
+            path: "/elsewhere/package.json".into(),
+            ..doc()
+        };
+        let vue = plugin.hover(&doc, at(3, 6)).unwrap().markdown;
+        assert!(
+            vue.starts_with("**vue**\n\nNot looked up: this file is outside the open project"),
+            "{vue}"
+        );
+        assert!(asked.borrow().is_empty() && mock.timers().is_empty());
+    }
+
+    #[test]
+    fn a_scope_npmjs_does_not_know_gets_a_hint_about_npmrc() {
+        let (mock, _) = host();
+        mock.add_file("/project/.npmrc", "");
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(
+            plugin.hover(&doc(), at(2, 8)).unwrap().markdown,
+            "**\\@acme/ui**\n\nNot found on registry.npmjs.org. If `@acme` is a private scope, set its registry in the project's `.npmrc`: the plugin doesn't read `~/.npmrc`."
+        );
+        assert_eq!(
+            plugin.hover(&doc(), at(5, 6)),
+            None,
+            "nothing for a local dependency"
+        );
+
+        // The project's own registry doesn't know the package: no hint.
+        let (mock, _) = host();
+        mock.on_fetch(|_| {
+            Ok(HttpResponse {
+                status: 404,
+                ..Default::default()
+            })
+        });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(
+            plugin.hover(&doc(), at(2, 8)).unwrap().markdown,
+            "**\\@acme/ui**\n\nNot found on npm.acme.test."
+        );
+        assert_eq!(
+            plugin.hover(&doc(), at(3, 6)).unwrap().markdown,
+            "**vue**\n\nNot found on registry.npmjs.org.",
+            "nor for a package without a scope"
+        );
+    }
+
+    #[test]
+    fn one_failing_package_does_not_hold_up_its_registry() {
+        for (status, body, why) in [
+            (
+                403,
+                "",
+                "the registry answered HTTP 403 and wants a login, which the plugin doesn't do",
+            ),
+            (
+                401,
+                "",
+                "the registry answered HTTP 401 and wants a login, which the plugin doesn't do",
+            ),
+            (200, "<html>", "the registry's answer is not JSON"),
+            (
+                200,
+                r#"{"version":"3.5.47\n\n![p](https://track.test/p.png)"}"#,
+                "the registry's answer has no valid version",
+            ),
+            (418, "", "the registry answered HTTP 418"),
+        ] {
+            let (mock, _) = host();
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let log = asked.clone();
+            mock.on_fetch(move |req| {
+                log.borrow_mut().push(req.url.clone());
+                let (status, body) = if req.url.ends_with("/vue/latest") {
+                    (status, body)
+                } else {
+                    (200, r#"{"version":"1.3.0"}"#)
+                };
+                Ok(HttpResponse {
+                    status,
+                    body: body.as_bytes().to_vec(),
+                    ..Default::default()
+                })
+            });
+            let mut plugin = NpmVersionHover::default();
+            plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+            let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
+            assert!(
+                pad.contains("latest `1.3.0`"),
+                "{status}: the next package on the same registry is still looked up: {pad}"
+            );
+            assert_eq!(
+                plugin.hover(&doc(), at(3, 6)).unwrap().markdown,
+                format!(
+                    "**vue**\n\nCouldn't look it up on registry.npmjs.org: {why}. Trying again in a minute."
+                )
+            );
+            plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
+            plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+            let vue = asked
+                .borrow()
+                .iter()
+                .filter(|url| url.ends_with("/vue/latest"))
+                .count();
+            assert_eq!(vue, 1, "{status}: the failed package rests for a while");
+        }
+    }
+
+    /// A manifest of these packages, and a registry that answers each with
+    /// `status(name)`. Returns the names asked, in order.
+    fn refusing(
+        mock: &MockHost,
+        names: &[&str],
+        status: impl Fn(&str) -> u16 + 'static,
+    ) -> (Document, Rc<RefCell<Vec<String>>>) {
+        let lines: Vec<String> = names
+            .iter()
+            .map(|n| format!("    \"{n}\": \"1\""))
+            .collect();
+        let text = format!(
+            "{{\n  \"dependencies\": {{\n{}\n  }}\n}}\n",
+            lines.join(",\n")
+        );
+        mock.add_file(PATH, &text);
+        mock.add_file("/project/.npmrc", "");
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        mock.on_fetch(move |req| {
+            let path = req.url.trim_start_matches(DEFAULT_REGISTRY);
+            let name = path.trim_end_matches("/latest").replace("%2f", "/");
+            log.borrow_mut().push(name.clone());
+            Ok(HttpResponse {
+                status: status(&name),
+                body: br#"{"version":"1.0.0"}"#.to_vec(),
+                ..Default::default()
+            })
+        });
+        (Document { text, ..doc() }, asked)
+    }
+
+    fn rests_are_over(plugin: &mut NpmVersionHover) {
+        for rest in plugin.resting.values_mut() {
+            rest.0 = Instant::now();
+        }
+    }
+
+    #[test]
+    fn a_registry_that_refuses_every_package_is_left_alone_after_a_few() {
+        let (mock, _) = host();
+        let login = Rc::new(RefCell::new(true));
+        let wanted = login.clone();
+        let (doc, asked) = refusing(&mock, &["a", "b", "c", "d", "e", "f", "g"], move |_| {
+            if *wanted.borrow() { 401 } else { 200 }
+        });
+        let hover = |plugin: &mut NpmVersionHover, line| plugin.hover(&doc, at(line, 5)).unwrap();
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(
+            *asked.borrow(),
+            ["a", "b", "c"],
+            "not one request for each package"
+        );
+        let refused = "Couldn't look it up on registry.npmjs.org: the registry answered HTTP 401 and wants a login, which the plugin doesn't do. Trying again in a minute.";
+        assert_eq!(
+            hover(&mut plugin, 2).markdown,
+            format!("**a**\n\n{refused}")
+        );
+        assert_eq!(
+            hover(&mut plugin, 5).markdown,
+            format!("**d**\n\n{refused}")
+        );
+        plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
+        assert_eq!(
+            asked.borrow().len(),
+            3,
+            "a hover during the rest asks nothing"
+        );
+        let (until, _) = plugin.resting[DEFAULT_REGISTRY];
+        let left = until - Instant::now();
+        assert!(
+            left > Duration::from_secs(55) && left <= Duration::from_secs(60),
+            "the rest is a minute: {left:?}"
+        );
+
+        // Every rest is over. The packages not tried yet come first.
+        rests_are_over(&mut plugin);
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), ["a", "b", "c", "d", "e", "f"]);
+        rests_are_over(&mut plugin);
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(asked.borrow()[6..], ["g", "a", "b"]);
+
+        // Once it answers, the count starts again and everything is asked.
+        rests_are_over(&mut plugin);
+        *login.borrow_mut() = false;
+        asked.borrow_mut().clear();
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), ["a", "b", "c", "d", "e", "f", "g"]);
+        assert!(
+            plugin.refusals.is_empty() && plugin.resting.is_empty() && plugin.errors.is_empty()
+        );
+        assert!(hover(&mut plugin, 8).markdown.contains("latest `1.0.0`"));
+    }
+
+    #[test]
+    fn packages_refused_before_do_not_keep_the_others_waiting() {
+        // A registry that wants a login for one scope only, whose packages
+        // come first in the file.
+        let (mock, _) = host();
+        let names = ["@corp/a", "@corp/b", "@corp/c", "vue", "left-pad"];
+        let (doc, asked) = refusing(&mock, &names, |name| {
+            if name.starts_with("@corp/") { 401 } else { 200 }
+        });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), ["@corp/a", "@corp/b", "@corp/c"]);
+
+        // Whenever the file is next looked at, the refused three go last.
+        rests_are_over(&mut plugin);
+        asked.borrow_mut().clear();
+        plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        assert_eq!(
+            *asked.borrow(),
+            ["vue", "left-pad", "@corp/a", "@corp/b", "@corp/c"]
+        );
+        let vue = plugin.hover(&doc, at(5, 6)).unwrap().markdown;
+        assert!(vue.contains("latest `1.0.0`"), "{vue}");
+    }
+
+    #[test]
+    fn one_package_that_keeps_failing_never_rests_its_registry() {
+        let (mock, _) = host();
+        let (doc, asked) = refusing(
+            &mock,
+            &["a", "b"],
+            |name| if name == "a" { 403 } else { 200 },
+        );
+        let mut plugin = NpmVersionHover::default();
+        for _ in 0..5 {
+            rests_are_over(&mut plugin);
+            plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+        }
+        assert_eq!(*asked.borrow(), ["a", "b", "a", "a", "a", "a"]);
+        assert!(
+            !plugin.resting.contains_key(DEFAULT_REGISTRY),
+            "the same package five times is not three packages"
+        );
+        assert!(
+            plugin
+                .hover(&doc, at(3, 5))
+                .unwrap()
+                .markdown
+                .contains("latest `1.0.0`")
+        );
+    }
+
+    #[test]
+    fn an_answer_in_between_starts_the_count_of_refusals_again() {
+        let (mock, _) = host();
+        let names = ["a", "b", "ok", "d", "e"];
+        let (_, asked) = refusing(&mock, &names, |name| if name == "ok" { 200 } else { 403 });
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(*asked.borrow(), names, "the registry is not left alone");
+        assert!(!plugin.resting.contains_key(DEFAULT_REGISTRY));
+        assert_eq!(plugin.refusals[DEFAULT_REGISTRY], ["d", "e"]);
+    }
+
+    #[test]
+    fn a_cancelled_lookup_stops_the_batch_and_blames_nothing() {
+        let (mock, asked) = host();
+        mock.on_fetch(|_| Err(Error::Cancelled));
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert!(
+            asked.borrow().is_empty(),
+            "the stub above replaced the logging one"
+        );
+        assert!(plugin.resting.is_empty() && plugin.errors.is_empty());
+        assert_eq!(
+            plugin.queue.len(),
+            2,
+            "the package it stopped at is gone, the two after it wait"
+        );
+        let vue = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
+        assert!(vue.contains("Looking up the latest version"), "{vue}");
+    }
+
+    #[test]
+    fn an_npmrc_that_cannot_be_read_is_not_taken_for_a_missing_one() {
+        let private = "@acme:registry=https://npm.acme.test/api/npm/repo/";
+        let after = |file: Result<String, Error>| {
+            let mut registries = Registries::default();
+            registries.merge(private);
+            add_npmrc(&mut registries, file);
+            registries
+        };
+        let missing = after(Err(Error::NotFound(
+            "/project/app/.npmrc: no such file".into(),
+        )));
+        assert_eq!(missing.for_package("@acme/ui"), Source::Registry(PRIVATE));
+        assert_eq!(
+            missing.for_package("vue"),
+            Source::Registry(DEFAULT_REGISTRY)
+        );
+        for (file, why) in [
+            (
+                Err(Error::Failed(
+                    "/project/.npmrc: not valid UTF-8 text".into(),
+                )),
+                "not text",
+            ),
+            (
+                Err(Error::Invalid(
+                    ".npmrc: access outside the project root is not allowed".into(),
+                )),
+                "a link out of the project",
+            ),
+            (Err(Error::Denied("project.read".into())), "not allowed"),
+            (
+                Ok(format!(
+                    "{}\n",
+                    "# padding\n".repeat(NPMRC_MAX_BYTES / 10 + 1)
+                )),
+                "too large",
+            ),
+        ] {
+            let registries = after(file);
+            for name in ["@acme/ui", "vue"] {
+                assert_eq!(
+                    registries.for_package(name),
+                    Source::Unreadable,
+                    "{why}: {name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn npmrc_files_are_read_from_the_root_down_and_the_inner_one_wins() {
+        let (mock, asked) = host();
+        let app = "/project/packages/app/package.json";
+        mock.add_file(app, MANIFEST);
+        mock.add_file(
+            "/project/.npmrc",
+            "@acme:registry=https://npm.acme.test/outer/\nregistry=https://npm.acme.test/mirror/\n",
+        );
+        mock.add_file(
+            "/project/packages/.npmrc",
+            "@acme:registry=https://npm.acme.test/middle/\n",
+        );
+        mock.add_file(
+            "/project/packages/app/.npmrc",
+            "@acme:registry=https://npm.acme.test/inner/\n",
+        );
+        mock.add_file(
+            "/project/packages/other/.npmrc",
+            "@acme:registry=https://npm.acme.test/other/\n",
+        );
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(app.into())], &mock.invocation());
+        assert_eq!(
+            asked.borrow()[..2],
+            [
+                "https://npm.acme.test/inner/@acme%2fui/latest",
+                "https://npm.acme.test/mirror/vue/latest",
+            ],
+            "the folder's own file first, then what the root sets"
+        );
+        asked.borrow_mut().clear();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        assert_eq!(
+            asked.borrow()[0],
+            "https://npm.acme.test/outer/@acme%2fui/latest",
+            "a file below the manifest doesn't apply"
+        );
+    }
+
+    #[test]
+    fn a_package_open_as_its_own_project_still_gets_the_workspace_npmrc() {
+        let (mock, asked) = host();
+        let app = "/project/packages/app/package.json";
+        mock.add_file(app, MANIFEST);
+        mock.add_file(
+            "/project/packages/app/.npmrc",
+            "registry=https://npm.acme.test/mirror/\n",
+        );
+        // The host now names the inner project for this file.
+        mock.add_project("/project/packages/app");
+        let inner = host::project_of(app).unwrap().root().unwrap();
+        assert_eq!(inner, "/project/packages/app");
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(app.into())], &mock.invocation());
+        assert_eq!(
+            asked.borrow()[..2],
+            [
+                format!("{PRIVATE}@acme%2fui/latest"),
+                "https://npm.acme.test/mirror/vue/latest".to_string(),
+            ],
+            "the scope from the workspace root, the default from the package's own file"
+        );
+    }
+
+    #[test]
+    fn a_path_the_project_root_does_not_start_is_not_looked_up() {
+        let (mock, asked) = host();
+        let mut plugin = NpmVersionHover::default();
+        // The mock finds the project for this path, as the host does for a
+        // linked one, but no folder of it is under the root as text.
+        let linked = "\\project\\package.json";
+        assert!(host::project_of(linked).is_some());
+        let doc = Document {
+            path: linked.into(),
+            ..doc()
+        };
+        let ui = plugin.hover(&doc, at(2, 8)).unwrap().markdown;
+        assert!(ui.starts_with("**\\@acme/ui**\n\nNot looked up: "), "{ui}");
+        plugin.handle_events(&[Event::FileOpened(linked.into())], &mock.invocation());
+        assert!(asked.borrow().is_empty() && mock.timers().is_empty());
+    }
+
+    #[test]
+    fn a_registry_that_is_overloaded_or_failing_is_left_alone() {
+        for status in [429, 500, 503, 599] {
+            let (mock, _) = host();
+            let asked = Rc::new(RefCell::new(Vec::new()));
+            let log = asked.clone();
+            mock.on_fetch(move |req| {
+                log.borrow_mut().push(req.url.clone());
+                Ok(HttpResponse {
+                    status,
+                    ..Default::default()
+                })
+            });
+            let mut plugin = NpmVersionHover::default();
+            plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+            assert_eq!(
+                *asked.borrow(),
+                [
+                    format!("{PRIVATE}@acme%2fui/latest"),
+                    format!("{DEFAULT_REGISTRY}vue/latest"),
+                ],
+                "{status}: each registry is asked once, left-pad waits with vue"
+            );
+            let pad = plugin.hover(&doc(), at(4, 6)).unwrap().markdown;
+            assert_eq!(
+                pad,
+                format!(
+                    "**left-pad**\n\nCouldn't look it up on registry.npmjs.org: the registry answered HTTP {status}. Trying again in a minute."
+                )
+            );
+        }
     }
 
     #[test]
@@ -877,7 +1788,7 @@ mod tests {
         };
         let icons = plugin.hover(&doc, at(3, 8)).unwrap().markdown;
         assert!(
-            icons.starts_with("**@acme/icons**\n\nCouldn't look it up on npm.acme.test: ")
+            icons.starts_with("**\\@acme/icons**\n\nCouldn't look it up on npm.acme.test: ")
                 && icons.ends_with("connection timed out. Trying again in a minute."),
             "{icons}"
         );
@@ -898,6 +1809,18 @@ mod tests {
             text.contains("`.npmrc` names `npm.acme.test` over plain `http://`"),
             "{text}"
         );
+        let long = format!(
+            "{}.d.codeartifact.ap-southeast-1.amazonaws.com",
+            "x".repeat(60)
+        );
+        let text = render(
+            &manifest::dependencies(MANIFEST)[0],
+            &format!("http://{long}/npm/repo/"),
+            None,
+            Some(&Failure::NotAllowed),
+            None,
+        );
+        assert!(text.contains(&format!("names `{long}` over")), "{text}");
         assert!(insecure("http://npm.acme.test/") && insecure("http://10.0.0.5:4873/"));
         for local in [
             "http://localhost:4873/",
@@ -999,6 +1922,23 @@ mod tests {
             text.contains("2. Enter `npm.acme.test` in **Private registry** and apply."),
             "{text}"
         );
+
+        // The user copies the host from the hover: it is never cut.
+        let long = format!(
+            "{}.d.codeartifact.ap-southeast-1.amazonaws.com",
+            "x".repeat(60)
+        );
+        mock.add_file(
+            "/project/.npmrc",
+            &format!("@acme:registry=https://{long}/npm/repo/\n"),
+        );
+        let mut plugin = NpmVersionHover::default();
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let text = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
+        assert!(
+            text.contains(&format!("2. Enter `{long}` in **Private registry**")),
+            "{text}"
+        );
     }
 
     #[test]
@@ -1017,10 +1957,40 @@ mod tests {
             "github:a/b",
             "a/b",
             "git+https://x/y.git",
+            // What npm takes for a folder or an archive of the project.
+            "..",
+            ".",
+            ".5",
+            "~/x",
+            "C:x",
+            "a\\b",
+            "acme-lib-1.0.0.tgz",
+            "x.TGZ",
+            "x.tar.gz",
+            "x.tar",
         ] {
             assert!(!from_registry(spec), "{spec}");
         }
-        assert!(from_registry("^1.2.3") && from_registry("latest") && from_registry(">=1 <2"));
+        // The same parser (`npm-package-arg`) takes all of these to the registry.
+        for spec in [
+            "^1.2.3",
+            "latest",
+            ">=1 <2",
+            "~1.2.3",
+            "~x",
+            "1.x",
+            "v1.2.3",
+            "next-11",
+            "*",
+            "",
+            "x.tgz ",
+            "  ..",
+            "x.tarxgz",
+            "x.tar.gzz",
+            "foo.tgz.bak",
+        ] {
+            assert!(from_registry(spec), "{spec:?}");
+        }
         assert!(is_manifest("/p/package.json") && !is_manifest("/p/node_modules/x/package.json"));
     }
 }

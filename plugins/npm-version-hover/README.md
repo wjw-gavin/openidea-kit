@@ -32,6 +32,19 @@ from the `.npmrc` files between the project root and the `package.json`, for exa
 @acme:registry=https://npm.acme.example/api/npm/repo/
 ```
 
+Each file is read line by line the way npm reads it (comments, quotes, escapes, the
+`scope` setting); checked against npm's own `ini` parser and registry choice. Where a
+line sets a registry the plugin can't work out, it doesn't guess: that package is not
+looked up, and its hover says so, rather than asked on a registry the line didn't name.
+
+With more than one `.npmrc` on the way from the project root to the `package.json`, the
+one nearer the `package.json` wins, key by key. That is the plugin's own rule, and the
+package managers differ here: npm reads one `.npmrc` per project (in a workspace, the
+root's), pnpm the workspace's and the package's. For the packages of a workspace, keep
+the registry lines in the root `.npmrc` and they all agree. A nested package that isn't
+part of the workspace is a project of its own to npm, which then reads only the `.npmrc`
+next to it; the plugin still applies the root's.
+
 Public packages need nothing more. For a private registry (an internal Artifactory,
 Nexus or Verdaccio, a mirror), the plugin needs your permission to contact its host:
 
@@ -49,10 +62,25 @@ work, see the [FAQ](#faq).
 Limits:
 
 - `~/.npmrc` is not read: reading outside the project needs a high-risk permission.
-  Put the registry lines in the project's `.npmrc`.
+  Put the registry lines in the project's `.npmrc`. Until then, what only `~/.npmrc`
+  sets (a scope's registry, or a mirror as the default `registry`) isn't seen, and those
+  packages are asked on the public registry. The same goes for a `.npmrc` above the
+  folder you opened: open the workspace root (as well, if you like: a package open as a
+  project inside its open workspace gets the workspace's `.npmrc` too).
 - No authentication: registries that need a login to read package metadata are not
   supported. Registries behind a VPN work while the VPN is up.
-- `${ENV_VAR}` registry URLs are ignored (the plugin can't see your environment).
+- A registry set through an environment variable (`${NPM_REGISTRY}`) can't be read: the
+  plugin can't see your environment. The packages it covers are not looked up. The same
+  goes for a registry value that isn't a plain `http(s)` URL: one with a query or a
+  `..` in it, say, or an IPv6 address other than `[::1]`. A host, a port, a path and an
+  address like `10.0.0.5` are all fine.
+- Nothing in the project is looked up when a `.npmrc` has a line the plugin can't follow
+  the way npm does: a `[section]` header, a key built from an environment variable
+  (other than a `//host/:_authToken` line), or `userconfig`, `globalconfig` or `prefix`,
+  which point npm at another config file. Nor when a `.npmrc` is there but can't be
+  read: it isn't UTF-8 text, is a link out of the project, or is larger than 256 KiB.
+- A `package.json` outside the open project is not looked up: the plugin reads `.npmrc`
+  through the project.
 - Registries are asked over HTTPS; plain `http://` only on this machine (`localhost`).
 - Yarn 2+ reads scopes from `.yarnrc.yml`, which the plugin doesn't; npm and pnpm use
   `.npmrc`.
@@ -66,8 +94,11 @@ plugin never waits for the network while you hover. Every dependency of a
 saved, or when you first hover one that isn't cached yet (a file that was already
 open when the plugin started). That hover says "Looking up…": hover again a moment
 later; the hovered package goes first, the rest of the file follows. Answers are
-kept for an hour. When a registry doesn't answer, it is left alone for a minute so
-the rest keep working.
+kept for an hour. When a registry doesn't answer, or says it is overloaded, it is left
+alone for a minute so the rest keep working. When it refuses one package (HTTP 403, an
+answer that isn't JSON), only that package waits. Three different packages refused in a
+row with no answer in between, and the registry is left alone for a minute as well: one
+that wants a login gets a few requests, not one for every dependency.
 
 Ranges are read the way npm reads them, partial ones (`1`, `1.2`, `^0`, `1.x`) and
 prereleases included; checked against npm's own `semver`. A range it doesn't model
@@ -75,7 +106,8 @@ prereleases included; checked against npm's own `semver`. A range it doesn't mod
 The installed version comes from the nearest `node_modules`, up to the project root,
 where workspaces put it.
 
-Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies.
+Skipped: `file:`, `link:`, `workspace:`, `npm:` aliases, git and URL dependencies, and
+what npm takes for a folder or an archive in the project (`..`, `lib-1.0.0.tgz`).
 
 ## FAQ
 
@@ -104,7 +136,27 @@ in the background.
 **A private package says "Couldn't look it up on … Trying again in a minute".**
 The registry didn't answer. For an internal registry, check the VPN. The plugin leaves
 that registry alone for a minute, then tries again on the next open, focus, save or
-hover. Registries that need a login to read package metadata aren't supported.
+hover. When the message names HTTP 401 or 403, the registry wants a login to read
+package metadata, which isn't supported. A refusal of one package doesn't stop the
+others on that registry.
+
+**A hover says "Not looked up: the project's `.npmrc` sets this package's registry in a way the plugin can't read".**
+`.npmrc` names a registry for this package, but not as a plain URL: through an
+environment variable (`@acme:registry=${ACME_REGISTRY}`), for example. npm would ask
+that registry; the plugin can't tell which one it is, and asking the public registry
+instead would send it the name of a private package. Write the URL out in the project's
+`.npmrc`. If every package says this, see the limits above: a `[section]` header, a key
+built from an environment variable, a line such as `userconfig=`, or a `.npmrc` that
+can't be read switches lookups off for the project.
+
+**A hover says "Not looked up: this file is outside the open project".**
+The plugin reads `.npmrc` through the project, so for a `package.json` opened on its own
+it can't tell where the packages come from. Open its folder as a project.
+
+**A scoped package says "Not found on registry.npmjs.org".**
+If the scope is private, its registry is probably set in `~/.npmrc`, or in a `.npmrc`
+above the folder you opened; the plugin reads neither. Add the `@scope:registry=…` line
+to the project's `.npmrc`.
 
 **It says `.npmrc` names the registry over plain `http://`.**
 The plugin only asks registries over HTTPS, or on this machine. Use the registry's

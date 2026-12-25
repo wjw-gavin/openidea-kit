@@ -39,8 +39,14 @@ scripts/link.sh npm-version-hover
 
 没配置之前，悬浮在这类包上会提示该填哪个主机。注意：
 
-- 只读取项目里的 `.npmrc`，不读 `~/.npmrc`（读取项目外的文件需要高风险权限），请把 registry 配置写进项目的 `.npmrc`。
+- 只读取项目里的 `.npmrc`，不读 `~/.npmrc`（读取项目外的文件需要高风险权限），请把 registry 配置写进项目的 `.npmrc`。在那之前，只在 `~/.npmrc` 里配置的内容（某个 scope 的仓库，或者把默认 `registry` 指向镜像）插件看不到，这些包会去公网 npm 查询。打开的目录之上的 `.npmrc` 同样读不到，请打开 workspace 根目录（同时打开也可以：包作为单独项目打开、而它所在的 workspace 也开着时，workspace 的 `.npmrc` 同样生效）。
+- `.npmrc` 的每一行按 npm 自己的方式读取（值后面的注释、引号、转义、`scope` 设置），并和 npm 的 `ini` 解析器、仓库选择逻辑做过对比测试。
+- 从项目根目录到 `package.json` 所在目录有多个 `.npmrc` 时，离 `package.json` 近的优先（逐个键覆盖）。这是插件自己的规则，各包管理器在这里并不一致：npm 每个项目只读一个 `.npmrc`（workspace 里读根目录的），pnpm 读 workspace 的和包自己的。对 workspace 里的包，把 registry 配置都写在根目录的 `.npmrc` 里，结果就一致。不属于 workspace 的嵌套包在 npm 看来是独立项目，npm 只读它旁边的 `.npmrc`；插件仍然会套用根目录的配置。
 - 不支持需要登录才能读取包信息的仓库。需要 VPN 的内网仓库，开着 VPN 时可用。
+- 用环境变量配置的 registry（`${NPM_REGISTRY}`）读不了，因为插件看不到你的环境变量。这些包不会被查询，也不会改去别的仓库查。registry 的值不是普通的 `http(s)` 地址时同样如此，比如带查询参数、路径里有 `..`，或者用了 `[::1]` 以外的 IPv6 地址。主机名、端口、路径以及 `10.0.0.5` 这样的地址都没问题。
+- 如果 `.npmrc` 里有插件无法按 npm 的方式解读的行，整个项目的包都不查询：`[section]` 段头、用环境变量拼出来的键名（`//host/:_authToken` 这类除外），或者 `userconfig`、`globalconfig`、`prefix`（它们让 npm 再去读另一个配置文件）。`.npmrc` 存在但读不了时也一样：不是 UTF-8 文本、是指向项目外的链接，或者超过 256 KiB。
+- 本地目录和压缩包形式的依赖（`..`、`lib-1.0.0.tgz`）不查询，和 `file:`、`workspace:` 一样。
+- 不在已打开项目里的 `package.json` 不查询：插件是通过项目读取 `.npmrc` 的。
 - 设置项一次只能填一个主机，改了以后需要重新批准。
 - 只通过 HTTPS 访问仓库；`http://` 只支持本机（`localhost`）。
 - Yarn 2 及以上版本把 scope 配置写在 `.yarnrc.yml` 里，插件不读这个文件；npm 和 pnpm 用的是 `.npmrc`。
@@ -61,7 +67,16 @@ scripts/link.sh npm-version-hover
 查一次仓库要几百毫秒，而 IDE 只给悬浮 50 毫秒，并且悬浮框显示后插件无法再更新它。过一两秒再悬浮一次即可。只有在插件启动前就已经打开的文件里，第一次悬浮会遇到这种情况，之后插件会在后台把整个文件的依赖都查好。
 
 **私有包提示 “Couldn't look it up on … Trying again in a minute”？**
-仓库没有响应。内网仓库请检查 VPN 是否开着。插件会暂停访问这个仓库一分钟，避免一直等超时拖慢其他包的悬浮；一分钟后，下次打开、切换、保存文件或悬浮时会重试。需要登录才能读取包信息的仓库不支持。
+仓库没有响应。内网仓库请检查 VPN 是否开着。插件会暂停访问这个仓库一分钟，避免一直等超时拖慢其他包的悬浮；一分钟后，下次打开、切换、保存文件或悬浮时会重试。如果提示里写的是 HTTP 401 或 403，说明仓库要求登录才能读取包信息，这种仓库不支持。单个包被拒绝不影响同一仓库的其他包；连续三个不同的包被拒绝且中间没有成功的，这个仓库也会暂停一分钟，避免对每个依赖都发一次请求。
+
+**提示 “Not looked up: the project's `.npmrc` sets this package's registry in a way the plugin can't read”？**
+`.npmrc` 给这个包指定了仓库，但写的不是普通地址，比如用了环境变量（`@acme:registry=${ACME_REGISTRY}`）。npm 会去那个仓库查，而插件不知道它是哪个；如果改去公网 npm 查，就会把私有包的名字发出去，所以插件不查。把地址直接写进项目的 `.npmrc` 即可。如果所有包都这样提示，看上面的注意事项：`[section]` 段头、用环境变量拼出来的键名、`userconfig=` 这类行，或者读不了的 `.npmrc`，都会让整个项目不查询。
+
+**提示 “Not looked up: this file is outside the open project”？**
+插件通过项目读取 `.npmrc`，单独打开的 `package.json` 无法判断包来自哪个仓库。把它所在的目录作为项目打开即可。
+
+**带 scope 的包提示 “Not found on registry.npmjs.org”？**
+如果这是私有 scope，它的仓库多半配在 `~/.npmrc` 或者所打开目录之上的 `.npmrc` 里，这两处插件都读不到。把 `@scope:registry=…` 这一行加到项目的 `.npmrc`。
 
 **提示 `.npmrc` 用的是 `http://`？**
 插件只通过 HTTPS 访问仓库（本机的 `localhost` 除外）。如果仓库有 `https://` 地址，请改用它。
