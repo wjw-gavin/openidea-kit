@@ -17,7 +17,7 @@ const keys = [
   "regi\\stry", "registry\\", "[]", "a[]", "\"a\\\"b\"", "\"re\\u0067istry\"", "'123'", "'true'",
   "'\"registry\"'", "\ufeffregistry", "\u00a0registry\u3000", "\u2028registry", "\u0085registry", "",
   "REGISTRY", "@acme:registry ", "'", "\"", "scope", "scope[]", "'scope'",
-  "userconfig", "globalconfig", "prefix",
+  "userconfig", "globalconfig", "prefix", "'fund'", "'null'", "'-1'", "//npm.acme.test/:always-auth",
 ];
 const seps = ["=", " = ", "  =", "=  ", "", "=="];
 const urls = ["https://npm.acme.test/api/npm/repo/", "https://mirror.example.com", "http://localhost:4873/", "https://me:s3cret@npm.corp.test/repo"];
@@ -50,6 +50,9 @@ const values = [
   "\"https://npm.acme.test/\\u002f\"", "\"a\\\"b\"", "\"a\"b\"", "'a'b'", "'\"https://x.test/\"'", "'{\"a\":1}'", "'[1]'",
   "'123'", "'-1'", "'true'", "'false'", "'null'", "'token'", "'fine'", "'not json'", "' x'", "'\tx'", "''", "\"\"", "'", "\"",
   "true", "false", "null", " true ", "\"true\"", "TRUE", "truex", "",
+  // Single quotes: `ini` keeps the JSON value when the inside parses, the text when it doesn't.
+  "'npm_abc123'", "' true'", "'null '", "'\tfalse\t'", "'\u00a0true'", "'true x'", "'nullable'", "'nul'", "'123abc'",
+  "'1e3'", "'1.'", "'01'", "'-'", "'-0'", "'1.5e+3 '", "'0x10'", "'.5'", "'1e'", "'1E-2'", "'+1'", "'0.0'", "'-01'",
   "https://npm.acme.test/a\\;b", "https://npm.acme.test/a\\#b", "a\\\\b", "a\\b", "trailing\\", "\\", "\\;", ";", "#",
   "${NPM_REGISTRY}", "https://${HOST}/repo/", "\\${X}", "x\u2028y", "x\u2029", "\u2028x", "a=b", "=", "x\ty",
 ];

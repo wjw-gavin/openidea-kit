@@ -92,8 +92,8 @@ file. When the parser learns a new form, extend the generator.
     `pickRegistry`, pacote's join, then `new URL`. When npm changes one of them, change
     `gen.js`.
 - `npmrc-diff/differential.rs` is an `#[ignore]`d test module. It checks `top_level`
-  against those keys, and that `Registries::for_package` gives exactly that URL, or
-  none.
+  against those keys, that it declines every file `ini.parse` throws on, and that
+  `Registries::for_package` gives exactly that URL, or none.
 
 ```sh
 OUT=<scratchpad>/npmrc-cases.json
@@ -124,6 +124,14 @@ What the test leaves out:
 - Which `.npmrc` files npm reads. npm takes one per project (the workspace root's), pnpm
   the workspace's and the package's; the plugin layers every one from the project root
   (and from an open project around it) down to the manifest. The README says so.
+- Other package managers' own files. Recent pnpm takes `registries` (and pnpm 11 also
+  `registry`) from `pnpm-workspace.yaml`, over `.npmrc`; older pnpm doesn't. The plugin
+  declines a project whose `pnpm-workspace.yaml` has such a key
+  (`pnpm_names_registries`, a line scan with unit tests, not a YAML parser). To see what
+  a pnpm version does, run `corepack pnpm@<version> add --lockfile-only <name>` in a
+  scratch project against a local server that logs the paths it is asked, with `HOME`
+  and the `XDG_*` folders set to an empty folder each time: pnpm caches metadata.
+  Yarn 2+ and `.yarnrc.yml` are a documented limit.
 - `npm-package-arg`, which decides whether a dependency is a registry one at all.
   `from_registry` has a unit test with that parser's answers; when it changes, ask the
   parser again (`npa.resolve(name, spec)`).

@@ -13,12 +13,18 @@ mod differential {
         let names: Vec<&str> = d["names"].as_array().unwrap().iter().map(|n| n.as_str().unwrap()).collect();
         let mut problems = Vec::new();
         let (mut read, mut files_declined, mut values_declined) = (0, 0, 0);
-        let (mut asked, mut not_asked) = (0, 0);
+        let (mut asked, mut not_asked, mut refused) = (0, 0, 0);
 
         for case in d["cases"].as_array().unwrap() {
             let text = case["text"].as_str().unwrap();
-            // `ini` threw: npm can't load the file either.
-            let Some(want) = case["top"].as_array() else { continue };
+            // `ini` threw: npm can't load the file, so the plugin must not read it either.
+            let Some(want) = case["top"].as_array() else {
+                refused += 1;
+                if top_level(text).is_some() {
+                    problems.push(format!("read {text:?}, which ini refuses"));
+                }
+                continue;
+            };
             // What the plugin declines must be something it is known to decline.
             let quoted = text.contains(['\'', '"']);
 
@@ -77,6 +83,7 @@ mod differential {
              null or JSON under a dotted key) and {values_declined} quoted values"
         );
         println!("registry picks: {asked} the same as npm's, {not_asked} left unasked");
+        println!("{refused} files that ini refuses");
         println!("{} problems", problems.len());
         for p in problems.iter().take(40) {
             println!("  {p}");
