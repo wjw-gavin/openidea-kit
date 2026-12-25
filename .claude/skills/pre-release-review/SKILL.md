@@ -78,5 +78,55 @@ the `*`, `x` and `1.x.3` forms; they fall back to "Declared …". Before committ
 the appended module, which sits between its `TEMP-DIFF` markers, and delete the case
 file. When the parser learns a new form, extend the generator.
 
+## Differential test against npm's `.npmrc` reading
+
+- `npmrc-diff/gen.js` uses the `ini` and `npm-registry-fetch` packages that npm itself
+  runs. It generates about 60,000 `.npmrc` files, most of them odd: quotes, escapes,
+  comments, lists, sections, stray whitespace and byte order marks, the `scope` setting,
+  and registry URLs a URL parser reads differently from how they look. For each one it
+  records:
+  - the top-level keys `ini.parse` sets, and their values when they are strings;
+  - where npm's request for a few package names then goes. The generator follows npm's
+    own steps after `ini`: the trim and the word values of `@npmcli/config`'s
+    `parse-field.js`, nopt's `url` type for `registry`, the `scope` flattening,
+    `pickRegistry`, pacote's join, then `new URL`. When npm changes one of them, change
+    `gen.js`.
+- `npmrc-diff/differential.rs` is an `#[ignore]`d test module. It checks `top_level`
+  against those keys, and that `Registries::for_package` gives exactly that URL, or
+  none.
+
+```sh
+OUT=<scratchpad>/npmrc-cases.json
+node .claude/skills/pre-release-review/npmrc-diff/gen.js "$(npm root -g)/npm/node_modules" "$OUT"
+cat .claude/skills/pre-release-review/npmrc-diff/differential.rs \
+  >> plugins/npm-version-hover/src/npmrc.rs                      # temporary
+NPMRC_CASES="$OUT" cargo test -q -p npm-version-hover --lib against_npm_ini \
+  -- --ignored --nocapture
+```
+
+The test should print `0 problems`. It also counts what the plugin declines: files with
+a section or a quoted key, quoted values that may be JSON, URLs that aren't plain.
+Declining means the package is not looked up, which is allowed; asking a registry npm
+wouldn't is not. Remove the appended module and the case file as above.
+
+Check that the test can fail: take one rule out of `normalize` or `merge` (the `scope`
+branch, the trim, the lower-casing of the host) and it should report problems.
+
+The generator is a model of npm, so check the model too when it changes: load a few of
+its files with the real `@npmcli/config` and `pacote`, or run the real `npm view`
+against a local server with `HOME` and `npm_config_userconfig` set to an empty folder.
+The review of 0.1.3 found three things an earlier model had missed that way.
+
+What the test leaves out:
+
+- `${VAR}`, which npm fills from the environment, and `userconfig`, `globalconfig` and
+  `prefix`, which make npm read another file. The plugin declines them all.
+- Which `.npmrc` files npm reads. npm takes one per project (the workspace root's), pnpm
+  the workspace's and the package's; the plugin layers every one from the project root
+  (and from an open project around it) down to the manifest. The README says so.
+- `npm-package-arg`, which decides whether a dependency is a registry one at all.
+  `from_registry` has a unit test with that parser's answers; when it changes, ask the
+  parser again (`npa.resolve(name, spec)`).
+
 Other reference libraries follow the same pattern: generate cases with the reference,
 compare them in a throwaway Rust test, and never commit the generated cases.
