@@ -77,13 +77,18 @@ Limits:
 - Nothing in the project is looked up when a `.npmrc` has a line the plugin can't follow
   the way npm does: a `[section]` header, a key built from an environment variable
   (other than a `//host/:_authToken` line), or `userconfig`, `globalconfig` or `prefix`,
-  which point npm at another config file. Nor when a `.npmrc` is there but can't be
-  read: it isn't UTF-8 text, is a link out of the project, or is larger than 256 KiB.
+  which point npm at another config file. A few rare forms do the same, such as `null`
+  or a JSON value in quotes under a key that has a dot in it. Nor is anything looked up
+  when a `.npmrc` is there but can't be read: it isn't UTF-8 text, is a link out of the
+  project, or is larger than 256 KiB.
 - A `package.json` outside the open project is not looked up: the plugin reads `.npmrc`
   through the project.
 - Registries are asked over HTTPS; plain `http://` only on this machine (`localhost`).
 - Yarn 2+ reads scopes from `.yarnrc.yml`, which the plugin doesn't; npm and pnpm use
-  `.npmrc`.
+  `.npmrc`. Recent pnpm also takes registries from `pnpm-workspace.yaml` (a `registries`
+  or `registry` key), over `.npmrc`; npm and older pnpm don't. With such a key in that
+  file the plugin can't tell which registry is meant, and nothing in the project is
+  looked up. Keep the registries in `.npmrc`, which every npm and pnpm reads.
 - The registry has to answer `GET /<name>/latest`, as npmjs and Artifactory do.
 
 ## How it checks
@@ -98,7 +103,8 @@ kept for an hour. When a registry doesn't answer, or says it is overloaded, it i
 alone for a minute so the rest keep working. When it refuses one package (HTTP 403, an
 answer that isn't JSON), only that package waits. Three different packages refused in a
 row with no answer in between, and the registry is left alone for a minute as well: one
-that wants a login gets a few requests, not one for every dependency.
+that wants a login gets a few requests, not one for every dependency. A package whose
+lookup failed is asked after the others the next time, so it doesn't keep them waiting.
 
 Ranges are read the way npm reads them, partial ones (`1`, `1.2`, `^0`, `1.x`) and
 prereleases included; checked against npm's own `semver`. A range it doesn't model
@@ -137,17 +143,20 @@ in the background.
 The registry didn't answer. For an internal registry, check the VPN. The plugin leaves
 that registry alone for a minute, then tries again on the next open, focus, save or
 hover. When the message names HTTP 401 or 403, the registry wants a login to read
-package metadata, which isn't supported. A refusal of one package doesn't stop the
-others on that registry.
+package metadata, which isn't supported. The same goes for "the registry sends the
+request on to" another host: that is a redirect, usually to a login page, and the plugin
+may only contact the host you approved. A refusal of one package doesn't stop the others
+on that registry; "3 packages in a row failed there" is what a package says that wasn't
+asked itself because of them.
 
-**A hover says "Not looked up: the project's `.npmrc` sets this package's registry in a way the plugin can't read".**
+**A hover says "Not looked up: the project sets this package's registry in a way the plugin can't read".**
 `.npmrc` names a registry for this package, but not as a plain URL: through an
 environment variable (`@acme:registry=${ACME_REGISTRY}`), for example. npm would ask
 that registry; the plugin can't tell which one it is, and asking the public registry
 instead would send it the name of a private package. Write the URL out in the project's
 `.npmrc`. If every package says this, see the limits above: a `[section]` header, a key
-built from an environment variable, a line such as `userconfig=`, or a `.npmrc` that
-can't be read switches lookups off for the project.
+built from an environment variable, a line such as `userconfig=`, a `.npmrc` that can't
+be read, or registries in `pnpm-workspace.yaml` switch lookups off for the project.
 
 **A hover says "Not looked up: this file is outside the open project".**
 The plugin reads `.npmrc` through the project, so for a `package.json` opened on its own
@@ -166,7 +175,7 @@ The plugin only asks registries over HTTPS, or on this machine. Use the registry
 
 | Permission                    | Why                                                                 |
 | ----------------------------- | ------------------------------------------------------------------- |
-| `project.read`                | Read `package.json`, `.npmrc` and `node_modules/<name>/package.json` |
+| `project.read`                | Read `package.json`, `.npmrc`, `pnpm-workspace.yaml` and `node_modules/<name>/package.json` |
 | `events`                      | Look up versions when a `package.json` is opened, focused or saved  |
 | `storage`                     | Remember each package's latest version for an hour                  |
 | `net:registry.npmjs.org`      | Ask the public npm registry                                         |

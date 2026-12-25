@@ -50,6 +50,24 @@ fn js_space(c: char) -> bool {
     (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}'
 }
 
+/// A number as `JSON.parse` takes it: `-0`, `12`, `1.5`, `1e3`.
+fn json_number(text: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let text = text.strip_prefix('-').unwrap_or(text);
+    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
+        Some((mantissa, exponent)) => (mantissa, Some(exponent)),
+        None => (text, None),
+    };
+    let (whole, fraction) = match mantissa.split_once('.') {
+        Some((whole, fraction)) => (whole, Some(fraction)),
+        None => (mantissa, None),
+    };
+    digits(whole)
+        && (whole == "0" || !whole.starts_with('0'))
+        && fraction.is_none_or(digits)
+        && exponent.is_none_or(|e| digits(e.strip_prefix(['+', '-']).unwrap_or(e)))
+}
+
 /// `ini`'s `unsafe`: trims, takes the quotes off, and stops at an unescaped
 /// `;` or `#`. `None` where `ini` hands the text to `JSON.parse` and the
 /// outcome isn't plainly the text itself.
@@ -68,10 +86,13 @@ fn unquote(raw: &str) -> Option<String> {
             &val[1..val.len() - 1]
         };
         // `JSON.parse` is tried on the inside and its result kept if it works.
-        // Text that can't begin a JSON value stays as it is.
-        let json_like = inner
-            .trim_start_matches([' ', '\t'])
-            .starts_with(|c: char| "\"{[-0123456789tfn".contains(c));
+        // These three come out like the bare words, which `ini` converts too.
+        let json = inner.trim_matches([' ', '\t']);
+        if matches!(json, "true" | "false" | "null") {
+            return Some(json.to_string());
+        }
+        // Text that is no JSON value stays as it is: `'npm_…'`, a token.
+        let json_like = json.starts_with(['"', '{', '[']) || json_number(json);
         return (!json_like).then(|| inner.to_string());
     }
     let mut out = String::new();
@@ -129,6 +150,12 @@ fn top_level(text: &str) -> Option<Vec<(String, Value)>> {
             Some((key, value)) => (key, Some(value)),
             None => (line, None),
         };
+        // `ini` throws on a key that is JSON's `null`: npm can't load the file.
+        let inside = key.trim_matches(js_space).strip_prefix('\'');
+        let inside = inside.and_then(|rest| rest.strip_suffix('\''));
+        if inside.is_some_and(|json| json.trim_matches([' ', '\t']) == "null") {
+            return None;
+        }
         let key = unquote(key)?;
         let (key, list) = match key.strip_suffix("[]") {
             Some(name) if !name.is_empty() => (name.to_string(), true),
@@ -249,6 +276,23 @@ fn normalize(url: &str) -> Option<String> {
     let path = path.trim_end_matches('/');
     let slash = if path.is_empty() { "" } else { "/" };
     Some(format!("{scheme}://{host}/{path}{slash}"))
+}
+
+/// Whether a `pnpm-workspace.yaml` has `registries` or `registry` as a key,
+/// in block or flow style, quoted or not. This is no YAML parser: a line that
+/// only looks like it counts as well.
+pub fn pnpm_names_registries(yaml: &str) -> bool {
+    let key = |line: &str, word: &str| {
+        line.match_indices(word).any(|(at, _)| {
+            let before = line[..at].chars().next_back();
+            let after = line[at + word.len()..].trim_start_matches(['"', '\'']);
+            before.is_none_or(|c| c.is_whitespace() || "{,\"'".contains(c))
+                && after.trim_start().starts_with(':')
+        })
+    };
+    yaml.split(['\r', '\n'])
+        .filter(|line| !line.trim_start().starts_with('#'))
+        .any(|line| key(line, "registries") || key(line, "registry"))
 }
 
 impl Registries {
@@ -453,11 +497,86 @@ mod tests {
             });
             assert_eq!(top_level(file), expected, "{file:?}");
         }
-        // Declined, where `ini` has the string "token": allowed, and never the other way round.
+        // Declined, where `ini` has the string "x": allowed, and never the other way round.
         assert_eq!(
-            top_level("a='token'"),
+            top_level("a='\"x\"'"),
             Some(vec![("a".to_string(), Value::Other)])
         );
+    }
+
+    /// `ini` hands what is inside single quotes to `JSON.parse` and keeps the
+    /// text when that fails.
+    #[test]
+    fn a_value_in_single_quotes_is_json_only_when_it_parses() {
+        let text = |t: &str| Value::Text(t.to_string());
+        let token = "//npm.acme.test/:_authToken";
+        for (file, expected) in [
+            ("a='token'", Some(vec![("a", text("token"))])),
+            // A token under a key with dots: this used to switch the project off.
+            (
+                "//npm.acme.test/:_authToken='npm_abc123'",
+                Some(vec![(token, text("npm_abc123"))]),
+            ),
+            ("'fund'=false", Some(vec![("fund", Value::Other)])),
+            ("'true'=x", Some(vec![("true", text("x"))])),
+            // `ini` throws on these two.
+            ("'null'=x", None),
+            ("a=b\n ' null'", None),
+            ("null=x", Some(vec![("null", text("x"))])),
+            ("a=' true '", Some(vec![("a", Value::Other)])),
+            ("a='true x'", Some(vec![("a", text("true x"))])),
+            ("a='\u{a0}null'", Some(vec![("a", text("\u{a0}null"))])),
+            ("a.b='null'", None),
+            ("a.b='\tnull '", None),
+            ("a.b='nullable'", Some(vec![("a.b", text("nullable"))])),
+            ("a='123abc'", Some(vec![("a", text("123abc"))])),
+            ("a='-1.5e3'", Some(vec![("a", Value::Other)])),
+            ("a.b='7'", None),
+        ] {
+            let expected = expected.map(|keys| {
+                keys.into_iter()
+                    .map(|(k, v)| (k.to_string(), v))
+                    .collect::<Vec<_>>()
+            });
+            assert_eq!(top_level(file), expected, "{file:?}");
+        }
+        for number in ["0", "-0", "12", "1.5", "-1.5e3", "1E+2", "0.0e-0", "10"] {
+            assert!(json_number(number), "{number}");
+        }
+        for text in [
+            "", "-", "01", "1.", ".5", "1e", "1e+", "+1", "1.5.2", "0x10", "1_0", "1 2",
+            "Infinity", "١",
+        ] {
+            assert!(!json_number(text), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_pnpm_workspace_file_that_names_registries_is_told_apart() {
+        for yaml in [
+            "registries:\n  default: https://mirror.example.com/\n",
+            "packages: []\r\nregistries: {default: https://mirror.example.com/}\r\n",
+            "\"registries\":\n  '@acme': https://npm.acme.test/\n",
+            "'registries' :\n",
+            "{packages: [], registries: {default: https://mirror.example.com/}}",
+            "{\n  packages: [],\n  \"registries\":{}\n}",
+            "registry: https://mirror.example.com/\n",
+            // Under another key pnpm ignores it. Counted all the same.
+            "catalog:\n  registry: ^1.0.0\n",
+        ] {
+            assert!(pnpm_names_registries(yaml), "{yaml:?}");
+        }
+        for yaml in [
+            "",
+            "packages:\n  - 'packages/*'\n",
+            "# registries: in .npmrc\n  # registry: too\n",
+            "registrySupportsTimeField: true\n",
+            "'@acme:registry': https://npm.acme.test/\n",
+            "myregistry: x\nregistry-url: y\nnpmRegistries: z\n",
+            "onlyBuiltDependencies:\n  - registries\n  - registry\n",
+        ] {
+            assert!(!pnpm_names_registries(yaml), "{yaml:?}");
+        }
     }
 
     #[test]
