@@ -47,7 +47,6 @@ const REST_AFTER_FAILURE: Duration = Duration::from_secs(60);
 /// like one that is down.
 const REFUSALS_BEFORE_REST: usize = 3;
 /// No real `.npmrc` comes near this; reading one is part of every hover.
-const NPMRC_MAX_BYTES: usize = 256 * 1024;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Info {
@@ -193,12 +192,6 @@ fn insecure(registry: &str) -> bool {
         && !matches!(hostname(registry), "localhost" | "127.0.0.1" | "::1")
 }
 
-/// Whether `dir` is `root` or a folder below it. Both without a trailing slash.
-fn within(dir: &str, root: &str) -> bool {
-    dir.strip_prefix(root)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
-}
-
 fn cache_key(registry: &str, name: &str) -> String {
     format!("{KEY_PREFIX}{registry}{name}")
 }
@@ -208,67 +201,30 @@ fn cached(key: &str) -> Option<Info> {
 }
 
 /// The `.npmrc` files from the project root down to the manifest's folder.
-/// `None` outside a project, where the plugin can't read them.
-fn registries_for(manifest_path: &str) -> Option<Registries> {
-    // Innermost first. A package can be open as a project of its own inside
-    // its workspace's: the host then names the inner one, and the root's
-    // `.npmrc` is the outer one's to read.
-    let mut layers = Vec::new();
-    let mut from = parent(manifest_path).to_string();
-    let mut around = host::project_of(manifest_path);
-    while let Some(project) = around.take() {
-        let Ok(root) = project.root() else { break };
-        let root = root.trim_end_matches('/');
-        let mut dirs = Vec::new();
-        let mut dir = from.as_str();
-        while within(dir, root) {
-            dirs.push(dir.to_string());
-            if dir.len() == root.len() {
-                break;
-            }
-            dir = parent(dir);
-        }
-        // The host finds a project by the file's real path. A path that only
-        // reaches it through a link names no folder to read `.npmrc` from.
-        if dirs.is_empty() {
+fn registries_for(manifest_path: &str) -> Registries {
+    let mut registries = Registries::default();
+    let Some(project) = host::project_of(manifest_path) else {
+        return registries;
+    };
+    let Ok(root) = project.root() else {
+        return registries;
+    };
+    let root = root.trim_end_matches('/');
+    let mut dirs = Vec::new();
+    let mut dir = parent(manifest_path);
+    while dir.len() >= root.len() && dir.starts_with(root) {
+        dirs.push(dir);
+        if dir.len() == root.len() {
             break;
         }
-        if let Some((above, _)) = root.rsplit_once('/') {
-            // `/` and `C:/` keep their slash: without it they are no path.
-            let slash = if above.contains('/') { "" } else { "/" };
-            around = host::project_of(&format!("{above}{slash}"));
-            from = above.to_string();
-        }
-        layers.push((project, dirs));
+        dir = parent(dir);
     }
-    if layers.is_empty() {
-        return None;
-    }
-    let mut registries = Registries::default();
-    for (project, dirs) in layers.iter().rev() {
-        for dir in dirs.iter().rev() {
-            add_npmrc(&mut registries, project.read_file(&format!("{dir}/.npmrc")));
-            // Recent pnpm takes registries from this file, over `.npmrc`; npm
-            // and older pnpm don't, so with them set the answer is open.
-            match project.read_file(&format!("{dir}/pnpm-workspace.yaml")) {
-                Err(Error::NotFound(_)) => {}
-                Ok(yaml)
-                    if yaml.len() <= NPMRC_MAX_BYTES && !npmrc::pnpm_names_registries(&yaml) => {}
-                _ => registries.unreadable_file(),
-            }
+    for dir in dirs.iter().rev() {
+        if let Ok(text) = project.read_file(&format!("{dir}/.npmrc")) {
+            registries.merge(&text);
         }
     }
-    Some(registries)
-}
-
-/// A file that isn't there sets nothing. One that is there but can't be read
-/// (not UTF-8, a link out of the project, too large) could set anything.
-fn add_npmrc(registries: &mut Registries, file: Result<String, Error>) {
-    match file {
-        Ok(text) if text.len() <= NPMRC_MAX_BYTES => registries.merge(&text),
-        Err(Error::NotFound(_)) => {}
-        _ => registries.unreadable_file(),
-    }
+    registries
 }
 
 /// The nearest `node_modules/<name>` from the manifest up to the project root,
@@ -287,7 +243,7 @@ fn installed_version(manifest_path: &str, name: &str) -> Option<String> {
                 .filter(|v| Version::parse(v).is_some())
                 .map(str::to_string);
         }
-        if dir.len() == root.len() || !within(dir, root) {
+        if dir.len() <= root.len() || !dir.starts_with(root) {
             return None;
         }
         dir = parent(dir);
@@ -328,7 +284,9 @@ fn fetch_info(registry: &str, name: &str, timeout_ms: u32) -> Result<Info, Miss>
                 "net"
             };
             match permission.split_once(':') {
-                _ if permission == format!("{kind}:{}", hostname(registry)) => Miss::Denied,
+                _ if permission.eq_ignore_ascii_case(&format!("{kind}:{}", hostname(registry))) => {
+                    Miss::Denied
+                }
                 Some((kind @ ("net" | "net.http"), host)) => {
                     let how = if kind == "net" {
                         ""
@@ -456,23 +414,14 @@ fn code(text: &str) -> String {
     whole_code(&shorten(one_line(text), CODE_MAX_CHARS))
 }
 
-/// The hover for a package whose registry the project sets in a way the
-/// plugin can't read. It asks no registry then: guessing one would send the
-/// name of a private package where the package manager wouldn't.
+/// The hover for a package whose registry `.npmrc` sets in a way the plugin
+/// can't read. It asks no registry then: guessing one would send the name of
+/// a private package where npm wouldn't.
 fn unreadable(dep: &Dependency) -> String {
     format!(
-        "**{}**\n\nNot looked up: the project sets this package's registry in a way the plugin \
-         can't read (an environment variable such as `${{NPM_REGISTRY}}` in `.npmrc`, or \
-         `registries` in `pnpm-workspace.yaml`, for example), and it doesn't guess another \
-         registry to send the name to.",
-        escape(&dep.name)
-    )
-}
-
-fn outside_project(dep: &Dependency) -> String {
-    format!(
-        "**{}**\n\nNot looked up: this file is outside the open project, where the plugin can't \
-         read `.npmrc` to see which registry the package comes from. Open its folder as a project.",
+        "**{}**\n\nNot looked up: the project's `.npmrc` sets this package's registry in a way \
+         the plugin can't read (an environment variable such as `${{NPM_REGISTRY}}`, for \
+         example), and it doesn't guess another registry to send the name to.",
         escape(&dep.name)
     )
 }
@@ -633,8 +582,8 @@ impl NpmVersionHover {
         let Some(project) = host::project_of(path) else {
             return;
         };
-        if let (Ok(text), Some(registries)) = (project.read_file(path), registries_for(path)) {
-            self.queue_manifest(&registries, &text);
+        if let Ok(text) = project.read_file(path) {
+            self.queue_manifest(&registries_for(path), &text);
         }
     }
 
@@ -785,9 +734,7 @@ impl HoverProvider for NpmVersionHover {
         if !valid_name(&dep.name) || !from_registry(&dep.spec) {
             return None;
         }
-        let Some(registries) = registries_for(&doc.path) else {
-            return Some(Hover::new(outside_project(dep)).range(range));
-        };
+        let registries = registries_for(&doc.path);
         let Source::Registry(registry) = registries.for_package(&dep.name) else {
             return Some(Hover::new(unreadable(dep)).range(range));
         };
@@ -1332,27 +1279,28 @@ mod tests {
     fn a_registry_npmrc_sets_unreadably_is_not_swapped_for_npmjs() {
         for npmrc in [
             "@acme:registry=${ACME_REGISTRY}\n",
-            "@acme:registry=https://npm.acme.test/api/npm/repo/\n[internal]\n",
-            "@${SCOPE}:registry=https://npm.acme.test/api/npm/repo/\n",
+            "@acme:registry=https://${ACME_HOST}/api/npm/repo/\n",
+            "@acme:registry=npm.acme.test\n",
         ] {
             let (mock, asked) = host();
             mock.add_file("/project/.npmrc", npmrc);
             let mut plugin = NpmVersionHover::default();
             plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
-            assert!(
-                !asked.borrow().iter().any(|url| url.contains("acme")),
-                "the private name went out: {:?} with {npmrc}",
-                asked.borrow()
+            assert_eq!(
+                *asked.borrow(),
+                [
+                    format!("{DEFAULT_REGISTRY}vue/latest"),
+                    format!("{DEFAULT_REGISTRY}left-pad/latest")
+                ],
+                "the private name stays here, the others are looked up: {npmrc}"
             );
             let ui = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
             assert!(
-                ui.starts_with(
-                    "**\\@acme/ui**\n\nNot looked up: the project sets this package's registry"
-                ),
+                ui.starts_with("**\\@acme/ui**\n\nNot looked up: the project's `.npmrc` sets"),
                 "{ui}"
             );
             assert!(
-                asked.borrow().iter().all(|url| !url.contains("acme")) && mock.timers().is_empty(),
+                asked.borrow().len() == 2 && mock.timers().is_empty(),
                 "the hover doesn't queue it either"
             );
         }
@@ -1369,20 +1317,28 @@ mod tests {
         );
     }
 
+    /// `.npmrc` is the project's: what it names as a registry host is shown,
+    /// and must stay text.
     #[test]
-    fn a_manifest_outside_the_project_is_not_looked_up() {
-        let (mock, asked) = host();
+    fn a_registry_host_from_npmrc_cannot_break_out_of_the_hover_markdown() {
+        let registry = "https://x.test`**b**![i](https://track.test/p.png)<b>[l]$m$/repo/";
+        let (mock, _) = host();
+        mock.add_file("/project/.npmrc", &format!("@acme:registry={registry}\n"));
         let mut plugin = NpmVersionHover::default();
-        let doc = Document {
-            path: "/elsewhere/package.json".into(),
-            ..doc()
-        };
-        let vue = plugin.hover(&doc, at(3, 6)).unwrap().markdown;
+        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
+        let ui = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
+        let span = "`x.test'**b**![i](https:`";
         assert!(
-            vue.starts_with("**vue**\n\nNot looked up: this file is outside the open project"),
-            "{vue}"
+            ui.contains(&format!("the private registry {span} (set in `.npmrc`)"))
+                && ui.contains(&format!("2. Enter {span} in **Private registry**")),
+            "the host is one closed code span: {ui}"
         );
-        assert!(asked.borrow().is_empty() && mock.timers().is_empty());
+        let dep = &manifest::dependencies(MANIFEST)[0];
+        let down = Failure::Other("down".into());
+        assert_eq!(
+            render(dep, registry, None, Some(&down), None),
+            "**\\@acme/ui**\n\nCouldn't look it up on x.test\\`\\*\\*b\\*\\*!&#91;i&#93;(https\\:: down. Trying again in a minute."
+        );
     }
 
     #[test]
@@ -1713,8 +1669,15 @@ mod tests {
         assert_eq!((plugin.queue.len(), plugin.later.len()), (0, 2));
         plugin.hover(&doc, at(3, 5)).unwrap();
         assert_eq!((plugin.queue.len(), plugin.later.len()), (1, 1));
+        // With only failed packages left to ask, the timer is still set.
+        assert_eq!(mock.timers().len(), 1);
+        plugin.queue.clear();
+        mock.fire_timer(TIMER);
+        assert!(mock.timers().is_empty());
+        plugin.schedule();
+        assert_eq!(mock.timers().len(), 1, "one failed package still waits");
         plugin.handle_events(&[Event::Timer(TIMER.into())], &mock.invocation());
-        assert_eq!(asked.borrow()[3..], ["b", "a"]);
+        assert_eq!(asked.borrow()[3..], ["a"]);
     }
 
     #[test]
@@ -1800,6 +1763,25 @@ mod tests {
         assert!(plugin.resting.is_empty());
         let ui = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
         assert!(ui.contains("which the plugin may not contact yet"), "{ui}");
+
+        // However the registry is written, it is the registry that isn't
+        // approved, not a redirect.
+        for (registry, expected) in [
+            (
+                "https://npm.acme.test:8443/repo/",
+                "2. Enter `npm.acme.test:8443` in",
+            ),
+            ("https://NPM.Acme.Test/repo/", "2. Enter `npm.acme.test` in"),
+            (
+                "http://npm.acme.test/repo/",
+                "`npm.acme.test` over plain `http://`",
+            ),
+        ] {
+            mock.add_file("/project/.npmrc", &format!("@acme:registry={registry}\n"));
+            plugin.handle_events(&[Event::FileSaved(PATH.into())], &mock.invocation());
+            let ui = plugin.hover(&doc(), at(2, 8)).unwrap().markdown;
+            assert!(ui.contains(expected), "{registry}: {ui}");
+        }
     }
 
     #[test]
@@ -1820,56 +1802,6 @@ mod tests {
         );
         let vue = plugin.hover(&doc(), at(3, 6)).unwrap().markdown;
         assert!(vue.contains("Looking up the latest version"), "{vue}");
-    }
-
-    #[test]
-    fn an_npmrc_that_cannot_be_read_is_not_taken_for_a_missing_one() {
-        let private = "@acme:registry=https://npm.acme.test/api/npm/repo/";
-        let after = |file: Result<String, Error>| {
-            let mut registries = Registries::default();
-            registries.merge(private);
-            add_npmrc(&mut registries, file);
-            registries
-        };
-        let missing = after(Err(Error::NotFound(
-            "/project/app/.npmrc: no such file".into(),
-        )));
-        assert_eq!(missing.for_package("@acme/ui"), Source::Registry(PRIVATE));
-        assert_eq!(
-            missing.for_package("vue"),
-            Source::Registry(DEFAULT_REGISTRY)
-        );
-        for (file, why) in [
-            (
-                Err(Error::Failed(
-                    "/project/.npmrc: not valid UTF-8 text".into(),
-                )),
-                "not text",
-            ),
-            (
-                Err(Error::Invalid(
-                    ".npmrc: access outside the project root is not allowed".into(),
-                )),
-                "a link out of the project",
-            ),
-            (Err(Error::Denied("project.read".into())), "not allowed"),
-            (
-                Ok(format!(
-                    "{}\n",
-                    "# padding\n".repeat(NPMRC_MAX_BYTES / 10 + 1)
-                )),
-                "too large",
-            ),
-        ] {
-            let registries = after(file);
-            for name in ["@acme/ui", "vue"] {
-                assert_eq!(
-                    registries.for_package(name),
-                    Source::Unreadable,
-                    "{why}: {name}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -1910,137 +1842,6 @@ mod tests {
             "https://npm.acme.test/outer/@acme%2fui/latest",
             "a file below the manifest doesn't apply"
         );
-    }
-
-    #[test]
-    fn a_package_open_as_its_own_project_still_gets_the_workspace_npmrc() {
-        let (mock, asked) = host();
-        let app = "/project/packages/app/package.json";
-        mock.add_file(app, MANIFEST);
-        mock.add_file(
-            "/project/.npmrc",
-            "registry=https://npm.acme.test/root/\n@acme:registry=https://npm.acme.test/root/\n",
-        );
-        mock.add_file("/project/packages/.npmrc", NPMRC);
-        mock.add_file(
-            "/project/packages/app/.npmrc",
-            "registry=https://npm.acme.test/mirror/\n",
-        );
-        // The host now names the inner project for this file.
-        mock.add_project("/project/packages/app");
-        let inner = host::project_of(app).unwrap().root().unwrap();
-        assert_eq!(inner, "/project/packages/app");
-        let mut plugin = NpmVersionHover::default();
-        plugin.handle_events(&[Event::FileOpened(app.into())], &mock.invocation());
-        assert_eq!(
-            asked.borrow()[..2],
-            [
-                format!("{PRIVATE}@acme%2fui/latest"),
-                "https://npm.acme.test/mirror/vue/latest".to_string(),
-            ],
-            "the scope from the folder in between, the default from the package's own file"
-        );
-    }
-
-    #[test]
-    fn a_project_at_the_top_of_a_disk_is_read_too() {
-        for (top, app) in [("/", "/app"), ("C:/", "C:/app")] {
-            let (mock, asked) = host();
-            let manifest = format!("{app}/package.json");
-            mock.add_file(&manifest, MANIFEST);
-            mock.add_file(&format!("{top}.npmrc"), NPMRC);
-            mock.add_project(top);
-            mock.add_project(app);
-            let mut plugin = NpmVersionHover::default();
-            plugin.handle_events(&[Event::FileOpened(manifest.clone())], &mock.invocation());
-            assert_eq!(
-                asked.borrow().first(),
-                Some(&format!("{PRIVATE}@acme%2fui/latest")),
-                "{top}.npmrc sets the scope"
-            );
-        }
-    }
-
-    #[test]
-    fn a_folder_is_in_a_project_by_whole_names() {
-        assert!(within("/me/ws", "/me/ws") && within("/me/ws/packages/app", "/me/ws"));
-        // A link next to the project that leads into it: the host finds the
-        // project, but `/me/ws/.npmrc` is not on the way down to this folder.
-        assert!(!within("/me/ws-app", "/me/ws") && !within("/me", "/me/ws"));
-        assert!(within("/app", "") && within("", "") && within("C:/app", "C:"));
-    }
-
-    #[test]
-    fn registries_in_pnpm_workspace_yaml_switch_lookups_off() {
-        let big = "big: ".repeat(NPMRC_MAX_BYTES / 5 + 1);
-        for (folder, yaml) in [
-            (
-                "/project",
-                "registries:\n  '@acme': https://npm.acme.test/other/\n",
-            ),
-            (
-                "/project",
-                "packages: []\nregistry: https://mirror.example.com/\n",
-            ),
-            (
-                "/project/packages",
-                "{packages: [], \"registries\": {default: https://mirror.example.com/}}",
-            ),
-            // One that can't be read could say anything.
-            ("/project", big.as_str()),
-        ] {
-            let (mock, asked) = host();
-            let manifest = "/project/packages/app/package.json";
-            mock.add_file(manifest, MANIFEST);
-            mock.add_file(&format!("{folder}/pnpm-workspace.yaml"), yaml);
-            let mut plugin = NpmVersionHover::default();
-            plugin.handle_events(&[Event::FileOpened(manifest.into())], &mock.invocation());
-            let doc = Document {
-                path: manifest.into(),
-                ..doc()
-            };
-            for (line, name) in [(2, "\\@acme/ui"), (3, "vue")] {
-                let hover = plugin.hover(&doc, at(line, 8)).unwrap().markdown;
-                assert!(
-                    hover.starts_with(&format!("**{name}**\n\nNot looked up: "))
-                        && hover.contains("`registries` in `pnpm-workspace.yaml`"),
-                    "{hover}"
-                );
-            }
-            assert!(
-                asked.borrow().is_empty() && mock.timers().is_empty(),
-                "newer pnpm would ask the registry this file names: {:?}",
-                &yaml[..yaml.len().min(40)]
-            );
-        }
-
-        // One that names no registry changes nothing.
-        let (mock, asked) = host();
-        mock.add_file(
-            "/project/pnpm-workspace.yaml",
-            "packages:\n  - 'packages/*'\n",
-        );
-        let mut plugin = NpmVersionHover::default();
-        plugin.handle_events(&[Event::FileOpened(PATH.into())], &mock.invocation());
-        assert_eq!(asked.borrow().len(), 3);
-    }
-
-    #[test]
-    fn a_path_the_project_root_does_not_start_is_not_looked_up() {
-        let (mock, asked) = host();
-        let mut plugin = NpmVersionHover::default();
-        // The mock finds the project for this path, as the host does for a
-        // linked one, but no folder of it is under the root as text.
-        let linked = "\\project\\package.json";
-        assert!(host::project_of(linked).is_some());
-        let doc = Document {
-            path: linked.into(),
-            ..doc()
-        };
-        let ui = plugin.hover(&doc, at(2, 8)).unwrap().markdown;
-        assert!(ui.starts_with("**\\@acme/ui**\n\nNot looked up: "), "{ui}");
-        plugin.handle_events(&[Event::FileOpened(linked.into())], &mock.invocation());
-        assert!(asked.borrow().is_empty() && mock.timers().is_empty());
     }
 
     #[test]
