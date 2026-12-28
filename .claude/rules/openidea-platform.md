@@ -55,11 +55,18 @@ the frontend. Search it before guessing.
 ## Installing a build to try it
 
 - `scripts/link.sh <name>` links the build for development. It reloads after every build.
+  The IDE loads installed packages first and ignores a linked folder with the same id, so
+  linking does nothing while the plugin is installed from the marketplace.
 - The IDE refuses a signed package whose publisher is not yet in the market index
-  ("unknown publisher"). To try the real install and permission flow before the listing:
-  1. Copy the package folder without `SIGNATURE.json`.
+  ("unknown publisher"). To try the real install and permission flow before the listing,
+  or a new build of a plugin that is already installed:
+  1. Copy the package folder without `SIGNATURE.json`: `plugin.toml`, `README.md`,
+     `LICENSE`, `icon.svg`, `settings.schema.json` and `dist/plugin.wasm`. Keep the copy
+     under the repo's `dist/`, which git ignores.
   2. Use the gear menu › **Install Plugin from Package File…** and pick the copy's
      `plugin.toml`. The dialog warns that the package is unsigned.
+
+  Over an installed version this is an update (tried from 0.1.2 to 0.1.3).
 - Plugin data on macOS:
   - `~/Library/Application Support/ai.l0ng.openidea/plugins/` holds `grants.json`,
     `links.json`, and `.data/<id>/storage/` (the data behind `host::storage`).
